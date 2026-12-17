@@ -121,14 +121,44 @@ def _refresh(args):
     kw = {"host": args.host, "port": args.port, "threads": args.threads}
     print(f"[grafit refresh] {refresh._stamp()} старт", flush=True)
     if args.all_stale:
+        if args.graph:
+            sys.exit("grafit refresh: укажи либо --all-stale, либо --graph")
         for line in refresh.refresh_all_stale(min_commits=args.min_commits, dry_run=args.dry_run,
-                                              index_kw=kw):
+                                              skip_graphify=args.skip_graphify, index_kw=kw):
             print(line, flush=True)
     else:
         root = Path(args.path) if args.path else None
-        print(refresh.refresh_project(root, min_commits=args.min_commits, after_hook=args.after_hook,
-                                      skip_graphify=args.skip_graphify, dry_run=args.dry_run,
-                                      index_kw=kw), flush=True)
+        try:
+            print(refresh.refresh_project(root, graph=args.graph, min_commits=args.min_commits,
+                                          after_hook=args.after_hook, skip_graphify=args.skip_graphify,
+                                          dry_run=args.dry_run, index_kw=kw), flush=True)
+        except RuntimeError as ex:
+            sys.exit(f"grafit refresh: {ex}")
+
+
+def _watch(args):
+    from . import refresh
+    kw = {"host": args.host, "port": args.port, "threads": args.threads}
+    root = common.project_root(Path(args.path))
+    print(f"[grafit watch] {root} — остановить: Ctrl+C", flush=True)
+    try:
+        for line in refresh.watch_project(root, graph=args.graph, debounce=args.debounce,
+                                          interval=args.interval, index_kw=kw):
+            print(line, flush=True)
+    except KeyboardInterrupt:
+        return
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as ex:
+        sys.exit(f"grafit watch: {ex}")
+
+
+def _cleanup(args):
+    from .cleanup import cleanup_stale
+    found = False
+    for line in cleanup_stale(apply=args.apply, graph=args.graph, host=args.host, port=args.port):
+        found = True
+        print(line, flush=True)
+    if not found:
+        print("Нет зарегистрированных графов для очистки.")
 
 
 def _hook(args):
@@ -180,6 +210,7 @@ def _query(args):
     if not cfg:
         sys.exit("config нет — сначала `grafit load`")
     name = common.graph_name(args.graph)
+    common.use_layers(name)
     model = search.get_embedder(cfg, threads=args.threads)
     qvec = search.embed_query(model, cfg, args.question)
     reranker = rname = None
@@ -197,7 +228,7 @@ def _query(args):
     if not rows:
         print(f"{fresh}\n[{name}] {args.question}\nпо фильтру --kind {args.kind} ничего: все "
               f"{res['filtered_out']} ближайших узлов — другого вида; повтори с --kind all"); return
-    quality = search.match_quality(res["best_dist"], res.get("bg_dist"))
+    quality = search.result_quality(res)
     if quality == "none":
         print(f"{fresh}\n[{name}] {args.question}\nничего похожего (лучший score "
               f"{1 - res['best_dist']:.3f} < {1 - search.NONE_DIST:.3f}) — по этой формулировке не "
@@ -236,6 +267,7 @@ def _query(args):
 def _nav_cmd(args, fmt):
     from . import nav
     name = common.graph_name(args.graph)
+    common.use_layers(name)
     g = common.connect(args.host, args.port).select_graph(name)
     fresh = common.freshness_line(name, live_root=(None if args.graph else common.project_root()))
     print("\n".join([fresh] + fmt(nav, g, name)))
@@ -246,7 +278,8 @@ def _tests(args):
 
 
 def _impact(args):
-    _nav_cmd(args, lambda nav, g, name: nav.format_impact(g, name, args.symbol, args.hops))
+    _nav_cmd(args, lambda nav, g, name: nav.format_impact(
+        g, name, args.symbol, args.hops, offset=args.offset, limit=args.limit))
 
 
 def _trace(args):
@@ -257,6 +290,7 @@ def _trace(args):
 def _similar(args):
     from . import dupes, search
     name = common.graph_name(args.graph)
+    common.use_layers(name)
     g = common.connect(args.host, args.port).select_graph(name)
     fresh = common.freshness_line(name, live_root=(None if args.graph else common.project_root()))
     reranker = search.get_reranker(threads=args.threads)[0] if args.rerank else None
@@ -292,6 +326,7 @@ def _similar(args):
 def _dupes(args):
     from . import dupes, search
     name = common.graph_name(args.graph)
+    common.use_layers(name)
     g = common.connect(args.host, args.port).select_graph(name)
     fresh = common.freshness_line(name, live_root=(None if args.graph else common.project_root()))
     reranker = search.get_reranker(threads=args.threads)[0] if args.rerank else None
@@ -348,6 +383,7 @@ def main():
 
     p = sub.add_parser("refresh", help="обновить отставший граф: graphify update (без LLM) + load")
     p.add_argument("path", nargs="?", default=None, help="корень проекта (по умолч. cwd)")
+    p.add_argument("--graph", help="имя графа, если при load задано явно")
     p.add_argument("--all-stale", action="store_true", help="все графы из meta.json, отставшие по коду")
     p.add_argument("--min-commits", type=int, default=1,
                    help="обновлять, если отстал хотя бы на N коммитов С ИЗМЕНЕНИЕМ кода (доки не в счёт)")
@@ -358,6 +394,22 @@ def main():
     p.add_argument("--nice", type=int, default=10, help="приоритет процесса (os.nice, по умолч. 10)")
     p.add_argument("--threads", type=int, default=4)
     p.set_defaults(fn=_refresh)
+
+    p = sub.add_parser("watch", help="обновлять граф при сохранении кода на диске (до Ctrl+C)")
+    p.add_argument("path", nargs="?", default=".", help="корень проекта (по умолч. cwd)")
+    p.add_argument("--graph", help="имя графа, если при load задано явно")
+    p.add_argument("--debounce", type=float, default=2, help="пауза после последней правки, с (2)")
+    p.add_argument("--interval", type=float, default=1, help="интервал проверки, с (1)")
+    p.add_argument("--threads", type=int, default=4)
+    p.set_defaults(fn=_watch)
+
+    p = sub.add_parser("cleanup", allow_abbrev=False,
+                       help="графы удалённых каталогов из реестра (по умолчанию только список)")
+    p.add_argument("--graph", help="ограничить очистку точным именем графа")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="только план (по умолчанию)")
+    mode.add_argument("--apply", action="store_true", help="удалить перечисленные графы и их регистрацию")
+    p.set_defaults(fn=_cleanup)
 
     p = sub.add_parser("hook", help="post-commit хук (фоновый grafit refresh) или --claude: "
                                      "хук Claude Code «похоже на существующее»")
@@ -389,7 +441,8 @@ def main():
     p.add_argument("--snippet", action="store_true", help="показать реальные строки исходника у узлов")
     p.add_argument("--cand", type=int, default=60)
     p.add_argument("--test-penalty", type=float, default=0.5)
-    p.add_argument("--hybrid", action="store_true", help="вектор+лексика (RRF), opt-in")
+    p.add_argument("--hybrid", action=argparse.BooleanOptionalAction, default=True,
+                   help="вектор + лексика, --no-hybrid для чистого вектора")
     p.add_argument("--lex-weight", type=float, default=0.4)
     p.add_argument("--no-generic-filter", action="store_true")
     p.add_argument("--rerank", action="store_true", help="кросс-энкодер реранкер, opt-in")
@@ -398,12 +451,14 @@ def main():
 
     p = sub.add_parser("tests", help="тесты, связанные с символом (перед изменением)")
     p.add_argument("symbol"); p.add_argument("--graph", default=None)
-    p.add_argument("--hops", type=int, default=2)
+    p.add_argument("--hops", type=int, default=3)
     p.set_defaults(fn=_tests)
 
     p = sub.add_parser("impact", help="что сломается при изменении символа (входящие зависимости)")
     p.add_argument("symbol"); p.add_argument("--graph", default=None)
     p.add_argument("--hops", type=int, default=2)
+    p.add_argument("--offset", type=int, default=0)
+    p.add_argument("--limit", type=int, default=40)
     p.set_defaults(fn=_impact)
 
     p = sub.add_parser("trace", help="проследить поток вперёд от символа (или путь до --to)")

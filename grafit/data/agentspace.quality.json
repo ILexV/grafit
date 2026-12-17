@@ -1,0 +1,23 @@
+{
+  "queries": [
+    {"q": "где реализован зум двумя пальцами на схеме архитектуры", "expect": "client/src/hooks/useZoomPan.ts:useZoomPan"},
+    {"q": "как понять что агент ждёт моего ответа по последнему сообщению чата", "expect": "server/src/office-wait.ts:asks_for_input"},
+    {"q": "checkOfficeWaits", "kind": "backend", "expect": "server/src/office-wait.ts:checkOfficeWaits"},
+    {"q": "sshExec", "kind": "backend", "expect": "server/src/ssh-exec.ts:sshExec"}
+  ],
+  "calls": [
+    ["server/src/office-wait.ts:checkOfficeWaits", "server/src/ssh-exec.ts:sshExec"],
+    ["server/src/office-wait.ts:checkOfficeWaits", "server/src/ssh-exec.ts:isExecOk"],
+    ["client/src/hooks/useZoomPan.ts:useZoomPan", "client/src/lib/zoomPan.ts:zoomAt"],
+    ["client/src/hooks/useZoomPan.ts:useZoomPan", "client/src/lib/zoomPan.ts:panBy"]
+  ],
+  "tests": [
+    ["client/src/lib/zoomPan.ts:zoomAt", "client/test/atlas-gestures.test.tsx"],
+    ["client/src/lib/zoomPan.ts:zoomAt", "client/test/zoomPan.test.ts"],
+    ["server/src/office-wait.ts:checkOfficeWaits", "server/test/office-omp-history.test.ts"]
+  ],
+  "non_duplicates": [
+    ["client/src/hooks/useZoomPan.ts:constrain", "client/src/lib/zoomPan.ts:fitState"],
+    ["client/src/hooks/useZoomPan.ts:constrain", "client/src/lib/zoomPan.ts:clampScale"]
+  ]
+}

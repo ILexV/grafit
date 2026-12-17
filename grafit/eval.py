@@ -6,7 +6,7 @@
 from __future__ import annotations
 import json
 from pathlib import Path
-from . import common, search
+from . import common, dupes, nav, search
 
 DEFAULT_GOLDEN = Path(__file__).resolve().parent / "data" / "golden.example.json"
 
@@ -33,12 +33,64 @@ def _evaluate(graph, embed_fn, gold, opts):
     return rec5 / n, rec10 / n, mrr / n, misses
 
 
+def quality_report(graph, embed_fn, gold):
+    """Эталон по полным путям. Пропавшие узлы не превращаются в успешные проверки."""
+    misses, ranks = [], []
+    for item in gold["queries"]:
+        q = item["q"]
+        result = search.search_ex(graph, embed_fn(q), q, k=10, kind=item.get("kind", "prod"))
+        rows = result["rows"] if search.result_quality(result) != "none" else ()
+        rank = next((i for i, r in enumerate(rows, 1)
+                     if f"{r[3]}:{nav._bare(r[1])}" == item["expect"]), None)
+        if rank is None or rank > 5:
+            misses.append({"question": q, "rank": rank})
+        ranks.append(rank)
+    metrics = {"queries": len(ranks),
+               "recall@5": sum(r is not None and r <= 5 for r in ranks) / len(ranks) if ranks else None,
+               "mrr@10": sum(1 / r for r in ranks if r) / len(ranks) if ranks else None}
+    for key in ("calls", "tests", "non_duplicates"):
+        found = checked = 0
+        cases = gold.get(key, [])
+        cache = {}
+        for src, dest in cases:
+            if src not in cache:
+                node = nav.resolve_node(graph, src)
+                hits = None
+                if node and key == "tests":
+                    hits = {t["sf"] for t in nav.test_hits(graph, src)}
+                elif node and key == "calls":
+                    rows, _ = nav.expand(graph, [node["id"]], "out", {"calls", "calls_ts"}, 1, 1000)
+                    hits = {r["id"] for r in rows}
+                elif node:
+                    res = dupes.similar(graph, src, k=10)
+                    if res is not None:
+                        hits = {r[0] for r in res["candidates"]}
+                cache[src] = hits
+            hits = cache[src]
+            target = {"id": dest} if key == "tests" else nav.resolve_node(graph, dest)
+            if hits is None or not target:
+                misses.append({"missing": [src, dest]})
+                continue
+            checked += 1
+            if target["id"] in hits:
+                found += 1
+            if (target["id"] in hits) == (key == "non_duplicates"):
+                misses.append({key: [src, dest]})
+        metrics[key] = {"checked": checked, "expected": len(cases)}
+        if key == "non_duplicates":
+            metrics[key]["false_positive_rate"] = found / checked if checked else None
+        else:
+            metrics[key]["recall"] = found / len(cases) if cases else None
+    return {"metrics": metrics, "misses": misses}
+
+
 def run_eval(graph=None, golden=None, host="localhost", port=6399, threads=4):
     cfg = common.load_config()
     if not cfg:
         raise SystemExit("config нет — сначала `grafit load` хотя бы для одного проекта")
     gold = json.loads(Path(golden or DEFAULT_GOLDEN).read_text(encoding="utf-8"))
     name = common.graph_name(graph)
+    common.use_layers(name)
     g = common.connect(host, port).select_graph(name)
 
     embedder = search.get_embedder(cfg, threads=threads)
@@ -48,6 +100,11 @@ def run_eval(graph=None, golden=None, host="localhost", port=6399, threads=4):
         if q not in qcache:
             qcache[q] = search.embed_query(embedder, cfg, q)
         return qcache[q]
+
+    if isinstance(gold, dict):
+        report = quality_report(g, embed_fn, gold)
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return report
 
     reranker, rname = search.get_reranker(threads=threads)
     configs = [

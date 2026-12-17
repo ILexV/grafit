@@ -9,6 +9,8 @@
 from __future__ import annotations
 import hashlib, json, os, re, subprocess, sys
 from pathlib import Path
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 HOME = Path(os.environ.get("GRAFIT_HOME", Path.home() / ".grafit"))
 CONFIG_PATH = HOME / "config.json"        # модель эмбеддингов (общая для всех проектов)
@@ -60,8 +62,7 @@ def load_registry() -> dict:
 
 
 def save_registry(reg: dict) -> None:
-    HOME.mkdir(parents=True, exist_ok=True)
-    REGISTRY_PATH.write_text(json.dumps(reg, indent=2, ensure_ascii=False))
+    atomic_json(REGISTRY_PATH, reg)
 
 
 def register(name: str, root: Path) -> None:
@@ -106,19 +107,42 @@ def now_iso() -> str:
 # built_at, root, nodes, edges, model}. Отдельно от реестра (тот строковый — его
 # читают list-инструменты), чтобы ничего не ломать.
 
+@contextmanager
+def metadata_lock():
+    """Общий RMW-замок реестра и метаданных: слотов заливки может быть несколько."""
+    import fcntl
+    META_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with open(META_PATH.parent / "metadata.lock", "a+") as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+
+
+def atomic_json(path: Path, data: dict, *, compact: bool = False) -> None:
+    import tempfile
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8",
+                                     delete=False) as out:
+        tmp = Path(out.name)
+        try:
+            json.dump(data, out, indent=None if compact else 2, ensure_ascii=False)
+            out.close()
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
 def load_meta() -> dict:
     return json.loads(META_PATH.read_text()) if META_PATH.exists() else {}
 
 
 def save_meta(name: str, **kw) -> dict:
     """Слить метаданные сборки для графа name (None-значения пропускаются)."""
-    meta = load_meta()
-    entry = meta.get(name, {})
-    entry.update({k: v for k, v in kw.items() if v is not None})
-    meta[name] = entry
-    HOME.mkdir(parents=True, exist_ok=True)
-    META_PATH.write_text(json.dumps(meta, indent=2, ensure_ascii=False))
-    return entry
+    with metadata_lock():
+        meta = load_meta()
+        entry = meta.setdefault(name, {})
+        entry.update({k: v for k, v in kw.items() if v is not None})
+        atomic_json(META_PATH, meta)
+        return entry
 
 
 # --- сериализация заливок (post-commit-хуки разных проектов не должны бить параллельно) ---
@@ -305,7 +329,8 @@ def git_info(root) -> dict | None:
 # хук graphify пересобирает graph.json только при их изменении, поэтому и «граф отстал»
 # считаем только по ним — коммит с одними .md не делает граф устаревшим.
 CODE_EXTENSIONS = {
-    ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".ejs", ".ets", ".go", ".rs", ".java", ".groovy",
+    ".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".ejs", ".ets",
+    ".go", ".rs", ".java", ".groovy",
     ".gradle", ".cpp", ".cc", ".cxx", ".c", ".h", ".hpp", ".rb", ".swift", ".kt", ".kts", ".cs",
     ".scala", ".php", ".lua", ".luau", ".toc", ".zig", ".ps1", ".ex", ".exs", ".m", ".mm", ".jl",
     ".vue", ".svelte", ".astro", ".dart", ".v", ".sv", ".svh", ".sql", ".r", ".f", ".F", ".f90",
@@ -350,8 +375,8 @@ def load_ignore_patterns(root, defaults: bool = True) -> list[str]:
     root = Path(root)
     out = default_ignore() if defaults else []
     for fn in (".graphifyignore", ".gitignore"):
-        p = root / fn
-        if p.exists():
+        p = source_path(root, fn)
+        if p and p.is_file():
             for raw in p.read_text(encoding="utf-8", errors="ignore").splitlines():
                 line = parse_ignore_line(raw)
                 if line:
@@ -415,22 +440,21 @@ def node_ignored(root, sf: str | None, patterns: list[str]) -> bool:
 
 def is_graph_code(rel: str, patterns: list[str]) -> bool:
     """Попадает ли файл в КОДОВУЮ часть графа (расширение кода и не в .graphifyignore)."""
-    if rel.startswith("graphify-out/"):
-        return False
-    return Path(rel).suffix in CODE_EXTENSIONS and not is_ignored(rel, patterns)
+    return (not rel.startswith("graphify-out/") and Path(rel).suffix in CODE_EXTENSIONS
+            and not is_sensitive(rel) and not is_ignored(rel, patterns))
 
 
 def changed_since(root, commit: str) -> list[str] | None:
-    """Файлы (относительно root), изменённые после коммита сборки: закоммиченное после него
-    + незакоммиченные правки отслеживаемых файлов. None — коммит недоступен (gc/другой клон)."""
+    """Коммиты, индекс, сохранённые правки и новые файлы. NUL сохраняет пробелы и кириллицу."""
+    from .sources import git_paths
     try:
-        r = subprocess.run(["git", "-C", str(root), "diff", "--name-only", "--relative", commit],
-                           capture_output=True, text=True, timeout=20)
-    except Exception:
+        changed = git_paths(root, "diff", "--name-only", "--relative", "--no-renames",
+                            "-z", commit, "--")
+        added = git_paths(root, "ls-files", "-z", "--others", "--exclude-standard")
+    except (OSError, subprocess.SubprocessError):
         return None
-    if r.returncode != 0:
-        return None
-    return [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+    return sorted(p for p in set(changed).union(added)
+                  if not p.startswith("graphify-out/") and not is_sensitive(p))
 
 
 def graph_freshness(name: str, live_root=None) -> dict:
@@ -441,20 +465,32 @@ def graph_freshness(name: str, live_root=None) -> dict:
     Плюс changed — все файлы, изменённые после сборки (для метки у узлов), и code_changed —
     только файлы кода графа: по ним решаем, устарел ли граф (доки/прочее его не меняют).
     """
+    from . import sources
     meta = load_meta().get(name)
-    if not meta or not meta.get("commit"):
-        return {"state": "unknown", "reason": "no_meta", "graph": meta or {}}
+    if not meta:
+        return {"state": "unknown", "reason": "no_meta", "graph": {}}
     root = Path(live_root) if live_root else Path(meta.get("root") or project_root())
+    baseline = sources.manifest(name, meta)
+    if meta.get("source_sha") and baseline is None:
+        return {"state": "unknown", "reason": "missing_manifest", "graph": meta}
     live = git_info(root)
-    if not live:
+    gc = meta.get("commit")
+    if not baseline and not gc:
+        return {"state": "unknown", "reason": "no_meta", "graph": meta}
+    if not root.is_dir() or (not baseline and not live):
         return {"state": "unknown", "reason": "not_git", "graph": meta, "live": None}
-    gc = meta["commit"]
-    changed = changed_since(root, gc)
+    changed = changed_since(root, gc) if live and gc else None
     pats = load_ignore_patterns(root)
-    extra = {"changed": changed,
-             "code_changed": None if changed is None else [f for f in changed if is_graph_code(f, pats)]}
-    if live["commit"] == gc:
-        return {"state": "dirty" if live["dirty"] else "fresh",
+    if baseline:
+        extra = sources.delta(root, pats, baseline, changed)
+        docs = [p for p in changed or [] if not is_graph_code(p, pats)]
+        extra["changed"] = sorted(docs + extra["code_changed"])
+    else:
+        extra = {"changed": changed,
+                 "code_changed": None if changed is None else [p for p in changed if is_graph_code(p, pats)]}
+    if not live or not gc or live["commit"] == gc:
+        dirty = bool(extra["code_changed"] or (live and live["dirty"]))
+        return {"state": "dirty" if dirty else "fresh", "snapshot_only": not (live and gc),
                 "behind": 0, "graph": meta, "live": live, **extra}
     anc = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", gc, "HEAD"],
                          capture_output=True).returncode == 0
@@ -473,6 +509,8 @@ def is_stale(f: dict, min_commits: int = 1) -> bool:
     """Граф надо обновить: после сборки изменён КОД графа (или его не сравнить — история
     разошлась/коммит недоступен). Коммиты только с доками устареванием не считаются."""
     st = f.get("state")
+    if f.get("reason") == "missing_manifest":
+        return True
     if st in ("fresh", "unknown"):
         return False
     code = f.get("code_changed")
@@ -501,14 +539,18 @@ def freshness_line(name: str, live_root=None, f: dict | None = None) -> str:
     f = f or graph_freshness(name, live_root)
     st = f["state"]
     short = (f.get("graph") or {}).get("short") or "?"
+    if f.get("snapshot_only"):
+        short = (f["graph"].get("source_sha") or "?")[:8]
     if st == "fresh":
         return f"граф @ {short} · свежий"
     if st == "unknown":
+        if f.get("reason") == "missing_manifest":
+            return "снимок файлов графа недоступен — обнови: `grafit refresh`"
         if f.get("reason") == "not_git":
             return f"граф @ {short} (вне git — свежесть не отслеживается)"
         return "граф без метки свежести (залит старой версией — обнови: `grafit refresh`)"
     behind = f.get("behind")
-    where = {"dirty": "есть незакоммиченные правки",
+    where = {"dirty": "изменения на диске" if f.get("change_sha") else "есть незакоммиченные правки",
              "behind": f"HEAD +{behind if behind is not None else '?'} коммит(ов)",
              "diverged": "другая ветка/история"}[st]
     code = f.get("code_changed")
@@ -516,7 +558,7 @@ def freshness_line(name: str, live_root=None, f: dict | None = None) -> str:
         return (f"граф @ {short} · {where} · список изменений недоступен — при сомнении сверяй "
                 f"с файлом; обновить: `grafit refresh`")
     if not code:
-        return f"граф @ {short} · {where}, код не менялся (доки/прочее) — выдача актуальна"
+        return f"граф @ {short} · {where}, код не менялся после сборки — выдача актуальна"
     big = len(code) > ALARM_FILES or (behind or 0) > ALARM_COMMITS
     if big:
         return (f"⚠ граф @ {short} сильно отстал · {where} · изменено файлов кода: {len(code)} "
@@ -537,16 +579,23 @@ def freshness_report(name: str, live_root=None) -> str:
     built = m.get("built_at", "?")
     short = m.get("short", "?")
     branch = m.get("branch", "?")
-    lines = [head, f"  построен:  {built}  на коммите {short} ({branch})"]
+    base = f"на коммите {short} ({branch})" if m.get("commit") else "по файлам на диске"
+    lines = [head, f"  построен:  {built}  {base}"]
+    if m.get("source_sha"):
+        lines.append(f"  снимок:    {m['source_sha'][:12]} · файлов кода: {m.get('source_count', '?')}")
+    if f.get("reason") == "missing_manifest":
+        return "\n".join(lines + ["  снимок файлов недоступен — обнови: grafit refresh"])
     if m.get("dirty_at_build"):
-        lines.append("  внимание:  дерево было ГРЯЗНЫМ при сборке (часть правок не в графе)")
+        lines.append("  при сборке были незакоммиченные правки")
     live = f.get("live") or {}
     st = f["state"]
     ls, lb = live.get("short", "?"), live.get("branch", "?")
-    if st == "fresh":
+    if f.get("snapshot_only"):
+        lines.append("  сейчас:    сравнение по хешам файлов, без git")
+    elif st == "fresh":
         lines.append(f"  сейчас:    HEAD = {short} · совпадает, дерево чистое")
     elif st == "dirty":
-        lines.append(f"  сейчас:    HEAD = {short} · совпадает, есть незакоммиченные правки")
+        lines.append(f"  сейчас:    HEAD = {short} · есть изменения на диске")
     elif st == "behind":
         warn = " · дерево грязное" if live.get("dirty") else ""
         lines.append(f"  сейчас:    HEAD = {ls} ({lb}) · +{f.get('behind')} коммита(ов){warn}")
@@ -699,6 +748,33 @@ def list_graphs(host: str, port: int) -> list[str]:
         return list(load_registry().keys())
 
 
+def is_sensitive(sf: str) -> bool:
+    parts = (sf or "").lower().replace("\\", "/").split("/")
+    return (any(p in {"..", ".git", ".ssh", ".gnupg", ".aws", ".sonarqube", "secrets",
+                      "id_rsa", "id_ed25519", "credentials", ".npmrc", ".netrc"}
+                or p.startswith((".env", ".secrets", "secrets.", "credentials.")) for p in parts)
+            or parts[-1].endswith((".key", ".pem", ".pfx", ".p12", ".env"))
+            or "/server/data/" in f"/{'/'.join(parts)}/")
+
+
+def source_path(root, sf: str) -> Path | None:
+    """Путь внутри рабочего дерева, без ссылок, служебных хранилищ и секретов."""
+    if not sf or "\0" in sf:
+        return None
+    base = Path(root or ".").absolute()
+    path = base / sf
+    try:
+        rel = path.relative_to(base)
+    except ValueError:
+        return None
+    if is_sensitive(rel.as_posix()):
+        return None
+    try:
+        return path if path.resolve() == path else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
 def read_snippet(root, source_file, loc, window=12, max_chars=500, cache=None) -> str:
     """Сниппет исходника вокруг source_location ('L18' или 'L18-L30'). Кэш по файлу."""
     if not source_file or not loc:
@@ -708,16 +784,7 @@ def read_snippet(root, source_file, loc, window=12, max_chars=500, cache=None) -
         return ""
     start = int(nums[0])
     end = int(nums[1]) if len(nums) > 1 else None
-    p = (Path(root) / source_file) if root else Path(source_file)
-    key = str(p)
-    if cache is None:
-        cache = {}
-    if key not in cache:
-        try:
-            cache[key] = p.read_text(encoding="utf-8", errors="ignore").splitlines()
-        except Exception:
-            cache[key] = None
-    lines = cache[key]
+    lines = _file_lines(root, source_file, cache)
     if not lines:
         return ""
     b = max(0, start - 1)
@@ -728,14 +795,15 @@ def read_snippet(root, source_file, loc, window=12, max_chars=500, cache=None) -
 
 def _file_lines(root, source_file, cache=None):
     """Строки файла с кэшем по пути (тот же ключ str(p), что у read_snippet — общий cache)."""
-    p = (Path(root) / source_file) if root else Path(source_file)
-    key = str(p)
+    key = str(Path(root or ".") / source_file)
     if cache is None:
         cache = {}
     if key not in cache:
+        p = source_path(root, source_file)
         try:
-            cache[key] = p.read_text(encoding="utf-8", errors="ignore").splitlines()
-        except Exception:
+            cache[key] = (p.read_text(encoding="utf-8", errors="ignore").splitlines()
+                          if p and p.is_file() else None)
+        except OSError:
             cache[key] = None
     return cache[key]
 
@@ -903,7 +971,7 @@ def is_test_path(sf: str | None) -> bool:
 
 # Структурные связи (извлечены из AST — высокое доверие) vs выводные (по смыслу/LLM).
 STRUCTURAL_RELATIONS = {
-    "calls", "references", "method", "contains", "imports", "imports_from",
+    "calls", "calls_ts", "references", "method", "contains", "imports", "imports_from",
     "implements", "inherits", "defines", "re_exports",
 }
 
@@ -924,31 +992,78 @@ def is_service_path(sf: str | None) -> bool:
     return any(p.startswith(".") and p not in (".", "..") for p in (sf or "").split("/")[:-1])
 
 
-# Слой узла по расширению (сильнее каталога — язык однозначнее имени папки),
-# с фолбэком на сегмент пути для неоднозначных случаев.
-_FRONT_EXT = {"tsx", "jsx", "ts", "js", "mjs", "cjs", "vue", "svelte",
+# JS/TS выполняются на обеих сторонах. Учитываем границы пакетов монорепозитория.
+_JS_EXT = {"ts", "js", "mjs", "cjs", "mts", "cts"}
+_FRONT_EXT = _JS_EXT | {"tsx", "jsx", "vue", "svelte",
               "css", "scss", "sass", "less", "html"}
 _BACK_EXT = {"cs", "py", "go", "java", "kt", "rb", "php", "rs", "scala",
              "ex", "exs", "c", "cc", "cpp", "h", "hpp", "swift"}
 _FRONT_DIRS = {"frontend", "client", "web", "webapp", "ui"}
 _BACK_DIRS = {"backend", "server", "api"}
+_LAYERS: ContextVar[dict] = ContextVar("grafit_layers", default={})
+
+
+def configure_layers(root, nodes) -> dict:
+    """Подсказки пакетов: явный grafit.layer или зависимости только одной стороны."""
+    layers = {}
+    packages = {"package.json"}
+    for sf in {n.get("source_file") or "" for n in nodes}:
+        if sf.endswith("/package.json"):
+            packages.add(sf)
+        elif sf.endswith((".ts", ".js", ".mts", ".cts", ".mjs", ".cjs")):
+            # graphify может не включить package.json в граф.
+            packages.update((p / "package.json").as_posix() for p in Path(sf).parents)
+    for sf in packages:
+        p = source_path(root, sf)
+        if not p or not p.is_file():
+            continue
+        try:
+            pkg = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            continue
+        if not isinstance(pkg, dict):
+            continue
+        config = pkg.get("grafit")
+        layer = config.get("layer") if isinstance(config, dict) else None
+        deps = pkg.get("dependencies")
+        deps = set(deps) if isinstance(deps, dict) else set()
+        front = deps & {"react-dom", "vue", "@angular/core", "svelte", "preact"}
+        back = deps & {"express", "fastify", "@nestjs/core", "koa", "hapi", "@hapi/hapi", "hono"}
+        if layer not in ("frontend", "backend"):
+            if bool(front) == bool(back):
+                continue
+            layer = "frontend" if front else "backend"
+        layers[p.parent.relative_to(Path(root).absolute()).as_posix().lower()] = layer
+    _LAYERS.set(layers)
+    return layers
+
+
+def use_layers(name: str) -> None:
+    _LAYERS.set((load_meta().get(name) or {}).get("layers") or {})
 
 
 def layer_of(sf: str | None) -> str | None:
     """frontend | backend | None — слой узла по пути исходника (для kind-фильтра)."""
-    s = (sf or "").lower()
+    s = (sf or "").lower().replace("\\", "/").removeprefix("./")
     base = s.rsplit("/", 1)[-1]
     ext = base.rsplit(".", 1)[-1] if "." in base else ""
     if ext in _BACK_EXT:
         return "backend"
-    if ext in _FRONT_EXT:
+    if ext in _FRONT_EXT and ext not in _JS_EXT:
         return "frontend"
-    segs = s.split("/")
-    if any(p in _BACK_DIRS for p in segs):
-        return "backend"
-    if any(p in _FRONT_DIRS for p in segs):
-        return "frontend"
-    return None
+    parts = s.split("/")[:-1]
+    layers = _LAYERS.get()
+    if layers:
+        for i in range(len(parts), 0, -1):
+            layer = layers.get("/".join(parts[:i]))
+            if layer:
+                return layer
+    for part in parts:
+        if part in _FRONT_DIRS:
+            return "frontend"
+        if part in _BACK_DIRS:
+            return "backend"
+    return layers.get(".") or ("frontend" if ext in _JS_EXT else None)
 
 
 def kind_matches(sf: str | None, ft: str | None, kind: str) -> bool:
@@ -1091,6 +1206,8 @@ def node_texts(n: dict, comm_labels: dict, root=None, cache=None, snippets=True)
     if sf:
         parts.append(sf.replace("/", " ").replace(".", " "))
     tail = [n["file_type"]] if n.get("file_type") else []
+    if n.get("embedded_language"):
+        tail.append(n["embedded_language"])
     cl = comm_labels.get(str(n.get("community")))
     join = lambda ps: strip_control(" | ".join(p for p in ps if p))
     return join(parts + ([cl] if cl else []) + tail), join(parts + tail)

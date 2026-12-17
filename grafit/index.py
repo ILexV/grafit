@@ -8,7 +8,7 @@ import json, os, subprocess, sys
 from pathlib import Path
 from shutil import which
 
-from . import common
+from . import common, sources
 
 
 def _have_graphify() -> bool:
@@ -16,7 +16,9 @@ def _have_graphify() -> bool:
 
 
 def ensure_graph_json(project: Path, build: bool) -> Path:
-    gj = project / "graphify-out" / "graph.json"
+    gj = common.source_path(project, "graphify-out/graph.json")
+    if gj is None:
+        sys.exit("недопустимый путь graphify-out/graph.json")
     if gj.exists():
         return gj
     if build and _have_graphify():
@@ -34,31 +36,38 @@ def drop_ignored(root, nodes, links, patterns):
     graphify при `update` пересобирает только код: doc-узлы (.md из LLM-извлечения) каталога,
     который позже добавили в .graphifyignore, остаются в graph.json навсегда (hr: 247 узлов
     .scratch/*.md). Фильтр на заливке убирает их из FalkorDB без полной пересборки graphify."""
-    keep = [n for n in nodes if not common.node_ignored(root, n.get("source_file"), patterns)]
-    if len(keep) == len(nodes):
+    files = {n.get("source_file") for n in nodes}
+    excluded = {sf for sf in files if sf and (common.source_path(root, sf) is None
+                                               or common.node_ignored(root, sf, patterns))}
+    if not excluded:
         return nodes, links, 0
+    keep = [n for n in nodes if n.get("source_file") not in excluded]
     ids = {n["id"] for n in keep}
     links = [l for l in links if l.get("source") in ids and l.get("target") in ids]
     return keep, links, len(nodes) - len(keep)
 
 
 def index_project(project=None, graph=None, host="localhost", port=6399, model=None,
-                  no_snippets=False, no_cache=False, threads=4, batch=16, build=False, force=False):
+                  no_snippets=False, no_cache=False, threads=4, batch=16, build=False, force=False,
+                  snapshot: sources.Snapshot | None = None):
     root = common.project_root(Path(project) if project else None)
     name = common.graph_name(graph, root)
     gj = ensure_graph_json(root, build)
 
-    # Coalesce ДО глобального замка: если graph.json не изменился с прошлой успешной заливки —
-    # пропускаем мгновенно, не вставая в очередь за чужой заливкой (graphify детерминирован при
-    # PYTHONHASHSEED=0, одинаковый код → тот же файл). Per-project coalescing rerun-цикла держит
-    # вызывающий `_load` (become_active_loader), здесь конкуренции этого графа уже нет.
+    # Тело функции может поменяться без изменений AST в graph.json. Для пропуска должны
+    # совпасть также исходники, фильтры и версия обогащения графа.
     gsha = common.file_sha(gj)
     pats = common.load_ignore_patterns(root)
     isha = common.ignore_sha(pats)
     prev = common.load_meta().get(name) or {}
-    if not no_cache and not build and not force \
-            and prev.get("graph_sha") == gsha and prev.get("ignore_sha") == isha:
-        common.log(f"✓ граф '{name}': graph.json не изменился с прошлой заливки — пропуск (--force чтобы перезалить).")
+    snapshot = snapshot or sources.capture(name, root, pats, meta=prev)
+    if (not no_cache and not build and not force and prev.get("root") == str(root)
+            and prev.get("index_version") == sources.INDEX_VERSION
+            and prev.get("db_host") == host and prev.get("db_port") == port
+            and prev.get("graph_sha") == gsha and prev.get("ignore_sha") == isha
+            and prev.get("source_sha") == snapshot.sha and sources.manifest(name, prev)
+            and (not model or model == prev.get("model")) and prev.get("no_snippets") == no_snippets):
+        common.log(f"✓ граф '{name}': граф и исходники не изменились — пропуск (--force чтобы перезалить).")
         return {"graph": name, "skipped": True, "graph_sha": gsha}
 
     # Глобальный замок: сериализует заливки РАЗНЫХ проектов (post-commit-хуки бьют одновременно),
@@ -70,11 +79,17 @@ def index_project(project=None, graph=None, host="localhost", port=6399, model=N
     if dropped:
         common.log(f"пропущено узлов из игнорируемых файлов (.graphifyignore + умолчания "
                    f"{', '.join(common.default_ignore()) or '—'}): {dropped}")
-    labels_p = root / "graphify-out" / ".graphify_labels.json"
-    comm_labels = json.loads(labels_p.read_text(encoding="utf-8")) if labels_p.exists() else {}
+    if not nodes:
+        sys.exit(f"граф '{name}' пуст после фильтрации, предыдущий граф оставлен без изменений")
+    from . import enrich
+    enrich.augment(root, nodes, links)
+    layers = common.configure_layers(root, nodes)
+    labels_p = common.source_path(root, "graphify-out/.graphify_labels.json")
+    comm_labels = json.loads(labels_p.read_text(encoding="utf-8")) if labels_p and labels_p.exists() else {}
     common.log(f"проект: {root}\nграф FalkorDB: '{name}'  ({len(nodes)} узлов, {len(links)} рёбер)")
 
-    common.register(name, root)
+    with common.metadata_lock():
+        common.register(name, root)
 
     cfg = common.load_config()
     if model:
@@ -206,14 +221,17 @@ def index_project(project=None, graph=None, host="localhost", port=6399, model=N
     db.connection.execute_command("RENAME", tmp, name)
 
     # метка свежести: на каком git-коммите построен граф (для grafit status / шапки ответов)
-    gi = common.git_info(root) or {}
-    common.save_meta(name, commit=gi.get("commit"), short=gi.get("short"),
-                     committed_at=gi.get("committed_at"), branch=gi.get("branch"),
-                     dirty_at_build=gi.get("dirty"), built_at=common.now_iso(),
+    snapshot.save(name)
+    gi = snapshot.git
+    common.save_meta(name, commit=gi.get("commit", ""), short=gi.get("short", ""),
+                     committed_at=gi.get("committed_at", ""), branch=gi.get("branch", ""),
+                     dirty_at_build=gi.get("dirty", False), built_at=common.now_iso(),
                      root=str(root), nodes=cnt, edges=rel, model=model_name, graph_sha=gsha,
-                     ignore_sha=isha)
+                     ignore_sha=isha, source_sha=snapshot.sha, source_count=len(snapshot.files),
+                     index_version=sources.INDEX_VERSION, layers=layers, no_snippets=no_snippets,
+                     db_host=host, db_port=port)
     if gi.get("dirty"):
-        common.log("⚠ рабочее дерево грязное — граф отражает закоммиченное + несохранённые правки на диске")
+        common.log("рабочее дерево содержит незакоммиченные правки; сохранён снимок файлов на диске")
 
     common.log(f"✓ граф '{name}': {cnt} узлов, {rel} рёбер. Готово.")
     return {"graph": name, "nodes": cnt, "edges": rel, "dim": dim, "model": model_name}

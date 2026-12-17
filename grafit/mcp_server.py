@@ -1,8 +1,6 @@
 """MCP-сервер grafit: семантический поиск по коду из любого MCP-клиента (stdio).
 
-Инструменты: grafit_search, grafit_impact, grafit_tests, grafit_explain, grafit_trace,
-grafit_status, grafit_find_existing, grafit_similar, grafit_dupes
-(+ редкие: grafit_find_path, grafit_list_projects).
+Поиск, контекст задачи, связи, тесты, дубли, ревью и диагностика проектов.
 Эмбеддер грузится лениво (на первый запрос) и кэшируется — старт сервера лёгкий.
 Проект определяется по cwd клиента (или явным параметром project = имя графа).
 
@@ -13,7 +11,8 @@ GRAFIT_MCP_REFRESH=0 — не запускать фоновый `grafit refresh`
 """
 from __future__ import annotations
 import contextvars, functools, json, os, re, time
-from . import common, dupes, nav, search
+from pathlib import Path
+from . import common, contracts, dupes, insights, nav, reports, search
 
 HOST = os.environ.get("GRAFIT_HOST", "localhost")
 PORT = int(os.environ.get("GRAFIT_PORT", "6399"))
@@ -36,7 +35,11 @@ def _embed(question: str):
 def _graph(project: str | None):
     name = common.graph_name(project or None)
     _stat_set(project=name)
-    return common.connect(HOST, PORT).select_graph(name), name
+    db = common.connect(HOST, PORT)
+    if name not in db.connection.execute_command("GRAPH.LIST"):
+        raise ValueError(f"Граф '{name}' не загружен. Проверь grafit_list_projects или выполни grafit load.")
+    common.use_layers(name)
+    return db.select_graph(name), name
 
 
 class _Fresh:
@@ -58,7 +61,7 @@ def _fresh(name: str, project: str | None) -> str:
     return _Fresh(name, project).line
 
 
-_LEGEND = "  легенда: →исходящее · ←входящее · ─структурное (AST) · ⋯производное (by-naming)"
+_LEGEND = "  →исходящее · ←входящее · calls_ts: компилятор · ─ AST · ⋯ гипотеза"
 
 
 def _alt_lines(r: dict) -> list[str]:
@@ -66,8 +69,8 @@ def _alt_lines(r: dict) -> list[str]:
     alts = r.get("alternatives") or []
     if not r.get("ambiguous") or not alts:
         return []
-    items = "; ".join(f"{a['label']} ({a['ft']}, {a['sf']})" for a in alts)
-    return [f"  ещё кандидаты: {items}  — уточни project/точное имя/путь"]
+    items = "; ".join(f"{a['sf']}:{nav._bare(a['label'])} (@id:{a['id']})" for a in alts)
+    return [f"  ещё кандидаты: {items} — передай путь:символ или @id:…"]
 
 
 def _nb(direction, rel, mlabel, msf) -> str:
@@ -83,7 +86,13 @@ def _nb(direction, rel, mlabel, msf) -> str:
 def _root(name: str) -> str:
     """Корень проекта на диске для графа (из meta.json; иначе cwd)."""
     m = common.load_meta().get(name) or {}
-    return m.get("root") or str(common.project_root())
+    root = m.get("root") or common.load_registry().get(name)
+    if not root:
+        cwd = common.project_root()
+        if common.graph_name(root=cwd) != name:
+            raise ValueError(f"Для '{name}' не зарегистрирован локальный путь")
+        root = str(cwd)
+    return root
 
 
 _IDENT = re.compile(r"^[A-Za-z_$][\w$]*$")
@@ -169,7 +178,9 @@ def _logged(fn):
 
 # Редкие инструменты: GRAFIT_TOOLS=core их скрывает (меньше шума в списке инструментов агента).
 # similar/dupes НЕ редкие — поиск дублей перед написанием кода главный сценарий grafit.
-RARE_TOOLS = {"grafit_list_projects", "grafit_find_path"}
+RARE_TOOLS = {"grafit_list_projects", "grafit_find_path", "grafit_dead_code", "grafit_architecture",
+              "grafit_health", "grafit_history", "grafit_feedback", "grafit_patterns", "grafit_batch"}
+_TOOLS = {}
 
 
 def tool_enabled(name: str, spec: str | None = None) -> bool:
@@ -193,6 +204,10 @@ grafit — граф кода проекта с поиском ПО СМЫСЛУ 
 Главное: не писать заново то, что в проекте уже есть. Проекты большие, код писали разные
 модели, имена непредсказуемы — grep по тексту не находит, grafit находит по смыслу (синонимы,
 RU/EN, опечатки, другое название).
+• Для задачи целиком — grafit_context(question, token_budget), для ревью — grafit_review_diff.
+• Неоднозначное имя уточняй через путь:символ или @id:… из выдачи. calls_ts — компилятор,
+  calls — AST, inferred — гипотеза. Импорт сам по себе не доказывает вызова.
+• grafit_search: output=compact|json, offset и k; projects — явная область из нескольких графов.
 • Перед Write/Edit, создающим новую функцию/класс/сервис/хук/компонент, — grafit_find_existing
   («что он делает» по-русски + ключевые слова кода по-английски: «сумма в рублях, Intl.NumberFormat
   ru-RU»): покажет похожий существующий код со score. Нашлось — переиспользуй/расширь.
@@ -216,7 +231,8 @@ mcp = FastMCP("grafit", instructions=_INSTRUCTIONS)
 def _tool(fn):
     """Регистрация инструмента: журнал вызовов + фильтр GRAFIT_TOOLS."""
     if tool_enabled(fn.__name__):
-        mcp.tool()(_logged(fn))
+        _TOOLS[fn.__name__] = _logged(fn)
+        mcp.tool()(_TOOLS[fn.__name__])
     return fn
 
 
@@ -229,7 +245,7 @@ _Q_TEXT = {"strong": "сильное", "weak": "слабое — кандида�
 
 
 def _quality(res: dict) -> str:
-    return search.match_quality(res["best_dist"], res.get("bg_dist"))
+    return search.result_quality(res)
 
 
 def _verdict(res: dict) -> str:
@@ -258,114 +274,175 @@ def _empty_answer(fr, name, question, kind, res) -> str | None:
             f"вероятной функции) или проверь grep'ом по точному имени.")
 
 
-def _search_rows(question, project, k, kind):
-    qvec, _ = _embed(question)
-    g, name = _graph(project or None)
-    res = search.search_ex(g, qvec, question, k=k, kind=kind)
-    _stat_set(n=len(res["rows"]))
-    return g, name, res
+def _scope(project, projects):
+    if projects and project:
+        raise ValueError("Укажи project или projects, не оба")
+    if not projects:
+        return [project]
+    if len(projects) > 8 or not all(p.strip() for p in projects):
+        raise ValueError("Укажи от 1 до 8 имён графов")
+    return list(dict.fromkeys(common.graph_name(p) for p in projects))
 
 
-def _render_rows(g, name, rows, fr, snippet, neighbors, contracts=None, copies=None) -> list[str]:
-    root = _root(name) if snippet else None
-    fcache: dict = {}
-    out, any_nb = [], False
-    for nid, label, ft, sf, loc, clabel, text, dist in rows:
-        tag = " [test]" if common.is_test_path(sf) else ""
-        out.append(f"\n● {label} ({ft}){tag}  {_score(dist)}\n  {sf}:{loc}{fr.mark(sf)}")
-        if contracts and nid in contracts:
-            clabel_, csf = contracts[nid]
-            out.append(f"  ↳ контракт: {clabel_} ({csf}) — свёрнут сюда, это не дубль")
-        out.extend(dupes.copy_lines((copies or {}).get(nid)))
+def _lookup(question, project, projects, k, kind, offset, snippet, neighbors):
+    if not question.strip() or not 1 <= k <= 100 or not 0 <= offset <= 1000 or not 0 <= neighbors <= 50:
+        raise ValueError("Нужен запрос; k: 1…100, offset: 0…1000, neighbors: 0…50")
+    if kind not in ("prod", "code", "tests", "docs", "backend", "frontend", "all"):
+        raise ValueError(f"Неизвестный kind: {kind}")
+    scope = _scope(project, projects)
+    vec, _ = _embed(question)
+    candidates, sources, graphs = [], {}, {}
+    for p in scope:
+        graph, name = _graph(p or None)
+        graphs[name] = graph
+        res = search.search_ex(graph, vec, question, k=offset + k + 1, kind=kind)
+        fr = _Fresh(name, p or None)
+        empty = _empty_answer(fr, name, question, kind, res)
+        sources[name] = {"freshness": fr.line, "verdict": _verdict(res)}
+        if empty:
+            sources[name]["message"] = empty
+            continue
+        for rank, row in enumerate(res["rows"]):
+            if common.is_sensitive(row[3]):
+                continue
+            item = reports.hit(name, row, res, fr.changed)
+            score = res.get("scores", {}).get(row[0], item["score"] or 0)
+            candidates.append((score, rank, item))
+    if len(scope) > 1:
+        candidates.sort(key=lambda r: (-r[0], r[1], r[2]["project"]))
+    result = reports.page([r[2] for r in candidates], offset, k)
+    result["sources"] = sources
+    cache = {}
+    for item in result["items"]:
+        name = item["project"]
         if snippet:
-            out.extend(_quote(root, sf, loc, fcache, label, sf in fr.changed))
-        for d, rel, mlabel, msf in (search.neighbors(g, nid, neighbors) if neighbors else []):
-            any_nb = True
-            out.append("  " + _nb(d, rel, mlabel, msf))
-    if any_nb:
+            item["snippet"] = "\n".join(_quote(_root(name), item["file"], item["location"],
+                                                cache, item["label"], item["changed"]))
+        if neighbors:
+            item["neighbors"] = reports.neighbors(graphs[name], item["node_id"], neighbors)
+    _stat_set(n=len(result["items"]), project=",".join(graphs))
+    return result
+
+
+def _present(result, question, kind, output, existing=False):
+    if output == "json":
+        return reports.compact(result)
+    if output not in ("text", "compact"):
+        raise ValueError("output: text, compact или json")
+    short = output == "compact"
+    out = []
+    for name, info in result["sources"].items():
+        if "message" in info:
+            out.append(info["message"])
+        elif short:
+            out.append(f"[{name}] {info['freshness']}")
+        else:
+            out.append(f"{info['freshness']}\n[{name}] {question}  (kind={kind} · {info['verdict']})")
+    strong = bool(result["items"]) and result["items"][0]["quality"] == "strong"
+    if existing and result["items"] and not short:
+        out.append("похожее уже есть — проверь возможность переиспользования" if strong else
+                   "явный лидер не выделяется — проверь кандидатов")
+    for item in result["items"]:
+        score = item["score"]
+        sc = f"score {score:.2f}" if score is not None else "нет векторной оценки"
+        mark = "  ⚠ изменён после сборки" if item["changed"] else ""
+        prefix = f"[{item['project']}] " if len(result["sources"]) > 1 else ""
+        out.append(f"{prefix}● {item['label']}  {sc}  {item['file']}:{item['location']}{mark}")
+        if short:
+            continue
+        out.append(f"  @id:{item['node_id']}" + (" · " + "; ".join(item["reasons"]) if item["reasons"] else ""))
+        if item.get("contracts"):
+            label, sf = item["contracts"]
+            out.append(f"  ↳ контракт: {label} ({sf}) — свёрнут сюда, это не дубль")
+        out.extend(dupes.copy_lines(item.get("copies")))
+        if item.get("snippet"):
+            out.append(item["snippet"])
+        out.extend(_nb(e["direction"], e["relation"], e["label"], e["file"])
+                   for e in item.get("neighbors", ()))
+    if existing and not short and kind == "prod" and result["items"] and not strong:
+        out.append("kind=prod исключает служебный код: укажи kind=code или file=путь")
+    if result["next_offset"] is not None:
+        out.append(f"далее: offset={result['next_offset']}")
+    if not short and any(i.get("neighbors") for i in result["items"]):
         out.append(_LEGEND)
-    return out
+    return "\n".join(out)
 
 
 @_tool
 def grafit_search(question: str, k: int = 8, project: str = "", kind: str = "prod",
-                  snippet: bool = False, neighbors: int = 3) -> str:
-    """Где/как в проекте реализовано X — поиск ПО СМЫСЛУ, зови первым на разведке, до Read/Grep.
-    Пример: «где проверяется доступ к филиалу» → классы/методы с path:line и score, даже если
-    слов запроса нет в именах (синонимы, RU/EN, опечатки). grep — только для известной строки.
-
-    kind: prod (по умолч. — код без тестов/доков/генерёнки) | code | tests | docs | frontend |
-    backend | all. snippet: показать строки исходника. «ничего похожего» — по этой формулировке
-    не найдено (переформулируй), а не гарантия, что такого кода нет."""
-    g, name, res = _search_rows(question, project, k, kind)
-    fr = _Fresh(name, project or None)
-    empty = _empty_answer(fr, name, question, kind, res)
-    if empty:
-        return empty
-    out = [fr.line, f"[{name}] {question}  (kind={kind} · {_verdict(res)})"]
-    out.extend(_render_rows(g, name, res["rows"], fr, snippet, neighbors, res["contracts"],
-                            res.get("copies")))
-    return "\n".join(out)
+                  snippet: bool = False, neighbors: int = 3, output: str = "text",
+                  offset: int = 0, projects: list[str] | None = None) -> str:
+    """Где реализовано X — «где проверяется доступ к филиалу». Гибридный поиск по описанию
+    и именам. kind: prod|code|tests|docs|frontend|backend|all. output: text|compact|json.
+    projects: до 8 графов вместо project. Страница: offset, k. Пусто ≠ кода нет."""
+    result = _lookup(question, project, projects, k, kind, offset,
+                     snippet and output != "compact", 0 if output == "compact" else neighbors)
+    return _present(result, question, kind, output)
 
 
 @_tool
 def grafit_find_existing(description: str, k: int = 8, project: str = "", kind: str = "auto",
-                         file: str = "") -> str:
-    """ПЕРЕД тем как писать новую функцию/класс/сервис/хук/компонент — нет ли такого уже в проекте.
-    Опиши назначение по-русски + ключевые слова кода по-английски: «скачать файл в браузере,
-    Blob, createObjectURL» → похожий существующий код со score и строками исходника.
-
-    Сильное = лидер выделяется из фона; при слабом аналог всё равно может быть в списке.
-    file — куда пишешь новый код: kind=auto выберет по нему (служебный .claude/… → code)."""
+                         file: str = "", output: str = "text", offset: int = 0,
+                         projects: list[str] | None = None) -> str:
+    """Перед написанием кода найди реализацию по назначению и ключевым словам по-английски. file — куда пишешь код:
+    kind=auto подберёт область. output: text|compact|json. projects — явный список графов."""
     if kind == "auto":
         kind = dupes.auto_kind(file) if file else "prod"
-    g, name, res = _search_rows(description, project, k, kind)
-    fr = _Fresh(name, project or None)
-    empty = _empty_answer(fr, name, description, kind, res)
-    if empty:
-        return empty
-    q = _quality(res)
-    advice = ("похожее уже есть — сначала посмотри, нельзя ли переиспользовать/расширить"
-              if q == "strong" else
-              "явный лидер не выделяется — открой кандидатов ниже: аналог может быть среди них")
-    out = [fr.line, f"[{name}] уже есть? «{description}»  (kind={kind} · {_verdict(res)})",
-           f"вывод: {advice}"]
-    out.extend(_render_rows(g, name, res["rows"], fr, snippet=True, neighbors=0,
-                            contracts=res["contracts"], copies=res.get("copies")))
-    if kind == "prod" and q != "strong":
-        out.append("\n(kind=prod: служебный код .claude/, .opencode/, скрипты конвейера не входит — "
-                   "для него kind=code или file=путь)")
-    return "\n".join(out)
+    result = _lookup(description, project, projects, k, kind, offset, output != "compact", 0)
+    return _present(result, description, kind, output, existing=True)
 
 
 @_tool
-def grafit_impact(symbol: str, project: str = "", max_hops: int = 2) -> str:
+def grafit_impact(symbol: str, project: str = "", max_hops: int = 2,
+                  offset: int = 0, limit: int = 40, output: str = "text") -> str:
     """Что сломается, если изменить/удалить/перенести символ: кто его использует (в т.ч.
     непрямо), сгруппировано по tests/frontend/backend/contract/docs. Пример: «IUserBranchAccessService»
     → 40 потребителей за ~0,6 с; ловит то, что grep по имени пропускает. Точный обход графа."""
     g, name = _graph(project or None)
-    lines = nav.format_impact(g, name, symbol, int(max_hops))
+    if output == "json":
+        node = nav.resolve_node(g, symbol)
+        rows = nav.impact_rows(g, node, max_hops) if node else []
+        for r in rows:
+            r["confidence"] = "inferred" if r["inferred"] else reports.confidence(r["rel"])
+        return reports.compact({"project": name, "node": node, "total": len(rows),
+                                "freshness": _fresh(name, project or None), **reports.page(rows, offset, limit)})
+    lines = nav.format_impact(g, name, symbol, int(max_hops), offset=offset, limit=limit)
+    if output == "compact":
+        return "\n".join(lines)
     _stat_set(n=max(0, len(lines) - 1))
     return "\n".join([_fresh(name, project or None)] + lines)
 
 
 @_tool
-def grafit_tests(symbol: str, project: str = "", max_hops: int = 2) -> str:
+def grafit_tests(symbol: str, project: str = "", max_hops: int = 3, output: str = "text") -> str:
     """Какие тесты заденет правка символа (функции/класса/endpoint) — зови перед изменением,
     чтобы прогнать нужные тесты точечно. Обход графа + связи по конвенции имён."""
     g, name = _graph(project or None)
+    if output in ("compact", "json"):
+        hits = nav.test_hits(g, symbol, max_hops)
+        if output == "compact":
+            return "\n".join(f"{h['confidence']} {h['sf']}" for h in hits) or "Тесты не найдены"
+        return reports.compact({"project": name, "tests": hits, "freshness": _fresh(name, project or None)})
     lines = nav.format_tests(g, name, symbol, int(max_hops))
     _stat_set(n=max(0, len(lines) - 1))
     return "\n".join([_fresh(name, project or None)] + lines)
 
 
 @_tool
-def grafit_explain(symbol: str, project: str = "", neighbors: int = 10, snippet: bool = True) -> str:
+def grafit_explain(symbol: str, project: str = "", neighbors: int = 10, snippet: bool = True,
+                   output: str = "text") -> str:
     """Узел по ТОЧНОМУ имени (класс/функция) и его связи: где определён, что вызывает, кто
     использует, строки исходника. Имя неизвестно — сначала grafit_search."""
     g, name = _graph(project or None)
     fr = _Fresh(name, project or None)
     r = nav.resolve_node(g, symbol)
+    if output == "json":
+        result = {"project": name, "node": r, "freshness": fr.line}
+        if r:
+            result["neighbors"] = reports.neighbors(g, r["id"], neighbors)
+            if snippet:
+                result["snippet"] = _quote(_root(name), r["sf"], r["loc"], {}, r["label"], r["sf"] in fr.changed)
+        return reports.compact(result)
     if not r:
         _stat_set(n=0)
         return f"{fr.line}\n[{name}] узел '{symbol}' не найден"
@@ -376,8 +453,10 @@ def grafit_explain(symbol: str, project: str = "", neighbors: int = 10, snippet:
         hdr += f" · {r['n_candidates']} опред." + (" ⚠ неоднозначно" if r["ambiguous"] else "")
     elif r.get("fragments"):
         hdr += f" · +{r['fragments']} reference-узлов"
-    out = [fr.line, f"{hdr}\n  {r['sf']}:{r['loc']}{fr.mark(r['sf'])}"]
+    out = [fr.line, f"{hdr}\n  {r['sf']}:{r['loc']}{fr.mark(r['sf'])} @id:{r['id']}"]
     out.extend(_alt_lines(r))
+    if output == "compact":
+        return "\n".join(out)
     if snippet:
         out.extend(_quote(_root(name), r["sf"], r["loc"], {}, r["label"], r["sf"] in fr.changed))
     nbs = search.neighbors(g, r["id"], neighbors)
@@ -393,13 +472,41 @@ def grafit_explain(symbol: str, project: str = "", neighbors: int = 10, snippet:
     return "\n".join(out)
 
 
+def _path_json(graph, name, source, target, hops):
+    a, b = nav.resolve_node(graph, source), nav.resolve_node(graph, target)
+    data = {"project": name, "source": a, "target": b, "path": None}
+    if a and b:
+        calls = nav._id_path(graph, a, b, hops, calls_only=True)
+        path = calls or nav.find_route(graph, a, b, max_hops=hops)
+        if path:
+            labels, relations = path
+            data["path"] = {"labels": labels, "edges": relations, "call_flow": bool(calls)}
+            for e in relations:
+                e["confidence"] = ("inferred" if e.get("bridge") or e.get("composed")
+                                   else reports.confidence(e["rel"]))
+    return reports.compact(data)
+
+
 @_tool
 def grafit_trace(source: str, project: str = "", max_hops: int = 4, target: str = "",
-                 with_references: bool = False) -> str:
+                 with_references: bool = False, output: str = "text", offset: int = 0,
+                 limit: int = 40) -> str:
     """Куда течёт поток от символа: endpoint → handler → service → … (дерево вызовов вперёд).
     С target — кратчайший путь source→target. with_references подмешивает шумные references."""
     g, name = _graph(project or None)
+    if output == "json":
+        if target:
+            return _path_json(g, name, source, target, max_hops)
+        node = nav.resolve_node(g, source)
+        rels = nav.FLOW_RELS | ({"references"} if with_references else set())
+        rows, _ = nav.expand(g, [node["id"]] if node else [], "out", rels,
+                             max_hops, offset + limit + 1)
+        for row in rows:
+            row["confidence"] = reports.confidence(row["rel"])
+        return reports.compact({"project": name, "source": node, **reports.page(rows, offset, limit)})
     lines = nav.format_trace(g, name, source, int(max_hops), target, with_references)
+    if output == "compact":
+        return "\n".join(lines)
     _stat_set(n=max(0, len(lines) - 1))
     return "\n".join([_fresh(name, project or None)] + lines)
 
@@ -407,7 +514,7 @@ def grafit_trace(source: str, project: str = "", max_hops: int = 4, target: str 
 @_tool
 def grafit_similar(symbol: str = "", project: str = "", file: str = "", base: str = "", k: int = 8,
                    threshold: float = 0.10, kind: str = "auto", rerank: bool = False,
-                   snippet: bool = True) -> str:
+                   snippet: bool = True, output: str = "text") -> str:
     """Не дублирует ли код уже существующий — near-duplicate по телу (код→код).
     file=путь — читается РАБОЧЕЕ ДЕРЕВО (символа может не быть в графе). file без symbol —
     все объявления файла; base="HEAD" (или ветка) — только новые/изменённые в diff.
@@ -417,6 +524,31 @@ def grafit_similar(symbol: str = "", project: str = "", file: str = "", base: st
     reranker = search.get_reranker(threads=THREADS)[0] if rerank else None
     root = _root(name)
     rel = (os.path.relpath(os.path.abspath(file), root) if os.path.isabs(file) else file) if file else ""
+    if file and not common.source_path(root, rel):
+        raise ValueError("Файл вне доступной области проекта")
+    if base.startswith("-"):
+        raise ValueError("Ожидается git-ревизия")
+    if output in ("json", "compact"):
+        if file:
+            if symbol:
+                anchor = dupes.worktree_text(root, rel, symbol)
+                anchors = [anchor] if anchor else []
+            else:
+                anchors, _ = dupes.file_anchors(root, rel, base or None)
+            if symbol and anchors and reranker:
+                a = anchors[0]
+                results = [(a, dupes.similar_to_text(g, _embed_passage(a["text"])[0], a,
+                                                      k, threshold, kind, reranker))]
+            else:
+                results = dupes.similar_file(g, anchors, lambda ts: _embed_passages(ts)[0],
+                                             k=k, threshold=threshold, kind=kind)
+            truncated = len(anchors) > dupes.FILE_MAX_DECLS
+        else:
+            match = dupes.similar(g, symbol, k, threshold, kind, reranker) if symbol else None
+            results = [(match["resolved"], match)] if match else []
+            truncated = False
+        items = [reports.similarity(a, r, output == "compact") for a, r in results]
+        return reports.compact({"project": name, "items": items, "truncated": truncated})
     if file and not symbol:
         lines = dupes.format_similar_file(g, name, root, rel, lambda ts: _embed_passages(ts)[0],
                                           base=base or None, k=min(k, 3), threshold=threshold,
@@ -468,7 +600,8 @@ def _embed_passage(text: str):
 @_tool
 def grafit_dupes(project: str = "", kind: str = "prod", threshold: float = 0.06,
                  limit: int = 20, pairs: bool = False, include_framework: bool = False,
-                 rerank: bool = False, snippet: bool = False) -> str:
+                 rerank: bool = False, snippet: bool = False, output: str = "text",
+                 offset: int = 0) -> str:
     """Где в проекте копипаст: глобальный скан near-duplicate кода (кластеры или pairs=True —
     пары) — кандидаты на вынос общего кода. Дороже grafit_similar, для аудита.
 
@@ -477,6 +610,11 @@ def grafit_dupes(project: str = "", kind: str = "prod", threshold: float = 0.06,
     g, name = _graph(project or None)
     reranker = search.get_reranker(threads=THREADS)[0] if rerank else None
     root = _root(name) if snippet else None
+    if output in ("compact", "json") or offset:
+        scan = dupes.duplicate_pairs if pairs else dupes.find_duplicates
+        rows = scan(g, kind=kind, threshold=threshold, include_framework=include_framework,
+                    reranker=reranker)
+        return reports.compact({"project": name, "total": len(rows), **reports.page(rows, offset, limit)})
     fmt = dupes.format_pairs if pairs else dupes.format_duplicates
     lines = fmt(g, name, kind=kind, threshold=threshold, limit=limit,
                 include_framework=include_framework, reranker=reranker, root=root)
@@ -485,19 +623,26 @@ def grafit_dupes(project: str = "", kind: str = "prod", threshold: float = 0.06,
 
 
 @_tool
-def grafit_status(project: str = "") -> str:
+def grafit_status(project: str = "", output: str = "text") -> str:
     """Свежесть графа: на каком коммите построен и какие файлы кода изменены после сборки
     (их результаты перепроверь; остальное актуально)."""
     name = common.graph_name(project or None)
     _stat_set(project=name)
     live = None if project else common.project_root()
+    if output == "json":
+        return reports.compact(common.graph_freshness(name, live))
+    if output == "compact":
+        return common.freshness_line(name, live)
     return common.freshness_report(name, live_root=live)
 
 
 @_tool
-def grafit_find_path(source: str, target: str, project: str = "", max_hops: int = 6) -> str:
+def grafit_find_path(source: str, target: str, project: str = "", max_hops: int = 6,
+                     output: str = "text") -> str:
     """Как связаны две сущности: кратчайший путь в графе между ними (по именам)."""
     g, name = _graph(project or None)
+    if output == "json":
+        return _path_json(g, name, source, target, max_hops)
     fresh = _fresh(name, project or None)
     a, b = nav.resolve_node(g, source), nav.resolve_node(g, target)
     if not a or not b:
@@ -510,18 +655,158 @@ def grafit_find_path(source: str, target: str, project: str = "", max_hops: int 
             out.append(f"прямого пути нет; связано с {a['label']}:")
             out.extend(hint)
         return "\n".join(out)
-    return f"{fresh}\n{nav.render_path(name, path)}"
+    rendered = nav.render_path(name, path)
+    return rendered if output == "compact" else f"{fresh}\n{rendered}"
 
 
 @_tool
-def grafit_list_projects() -> str:
+def grafit_list_projects(output: str = "text") -> str:
     """Какие проекты залиты в grafit (имя графа → путь)."""
     reg = common.load_registry()
     gs = sorted(common.list_graphs(HOST, PORT))
     _stat_set(n=len(gs))
+    if output == "json":
+        return reports.compact({"projects": {g: reg.get(g) for g in gs}})
+    if output == "compact":
+        return ", ".join(gs)
     if not gs:
         return "нет загруженных проектов"
     return "\n".join(f"• {g}  {reg.get(g, '')}" for g in gs)
+
+
+@_tool
+def grafit_risk(symbol: str, project: str = "") -> dict:
+    """Риск изменения символа: потребители, тесты и основания оценки. Принимает @id:… ."""
+    graph, name = _graph(project or None)
+    return {"project": name, **insights.risk(graph, symbol)}
+
+
+@_tool
+def grafit_review_diff(base: str = "HEAD", project: str = "") -> dict:
+    """Проверить локальные изменения относительно git-ревизии: символы, риск, затронутые тесты."""
+    graph, name = _graph(project or None)
+    return {"project": name, "freshness": _fresh(name, project or None),
+            **insights.review_diff(graph, Path(_root(name)), base)}
+
+
+@_tool
+def grafit_dead_code(project: str = "", limit: int = 30, offset: int = 0) -> dict:
+    """Найти вероятно неиспользуемый код. Не доказательство: проверь динамические вызовы."""
+    graph, name = _graph(project or None)
+    return {"project": name, **insights.dead_code(graph, limit, offset)}
+
+
+@_tool
+def grafit_architecture(project: str = "", depth: int = 2) -> dict:
+    """Карта модулей и зависимостей проекта. depth — глубина группировки каталогов."""
+    graph, name = _graph(project or None)
+    return {"project": name, **insights.architecture(graph, depth)}
+
+
+@_tool
+def grafit_history(file: str, project: str = "", limit: int = 20) -> dict:
+    """История файла в git и другие файлы, обычно меняющиеся вместе с ним."""
+    name = common.graph_name(project or None)
+    return {"project": name, **insights.history(Path(_root(name)), file, limit)}
+
+
+@_tool
+def grafit_health(project: str = "") -> dict:
+    """Полнота графа, возможные проблемы со связями и статистика оценок результатов."""
+    graph, name = _graph(project or None)
+    return {"project": name, "feedback": reports.feedback_stats(name),
+            "freshness": _fresh(name, project or None), **insights.health(graph, name)}
+
+
+@_tool
+def grafit_contracts(query: str = "", project: str = "", projects: list[str] | None = None,
+                     offset: int = 0, limit: int = 30) -> dict:
+    """Связи HTTP, WS и DTO по исходникам. query — имя контракта или файл; projects — до 8 репозиториев."""
+    names = [common.graph_name(p or None) for p in _scope(project, projects)]
+    roots = {name: Path(_root(name)) for name in names}
+    rows = contracts.links(roots, query)
+    return {"projects": names, "total": len(rows), **reports.page(rows, offset, limit)}
+
+
+@_tool
+def grafit_patterns(question: str, project: str = "", limit: int = 5) -> dict:
+    """Какие зависимости и каталоги повторяются у реализаций задачи? Примеры из разных файлов."""
+    if not 1 <= limit <= 30:
+        raise ValueError("limit: 1…30")
+    result = _lookup(question, project, None, 16, "prod", 0, False, 0)
+    graph, name = _graph(project or None)
+    return {"project": name, "sources": result["sources"],
+            "patterns": reports.patterns(graph, result["items"], limit)}
+
+
+@_tool
+def grafit_context(question: str, project: str = "", token_budget: int = 4000,
+                   projects: list[str] | None = None, k: int = 4) -> str:
+    """Контекст задачи в JSON: реализации, связи, тесты, риск, контракты. token_budget: 128…64000,
+    консервативный предел в байтах UTF-8. projects вместо project — явная область поиска."""
+    if not 128 <= token_budget <= 64000 or not 1 <= k <= 10:
+        raise ValueError("token_budget: 128…64000; k: 1…10")
+    result = _lookup(question, project, projects, k, "prod", 0, True, 5)
+    items = result["items"]
+    if items:
+        roots = {name: Path(_root(name)) for name in result["sources"]}
+        by_file = {}
+        for edge in contracts.links(roots):
+            for key in ("source", "target"):
+                end = edge[key]
+                by_file.setdefault((end["project"], end["file"]), set()).add(edge["contract"])
+        for name in roots:
+            graph, _ = _graph(name)
+            for row in items:
+                if row["project"] != name:
+                    continue
+                review = insights.risk(graph, "@id:" + row["node_id"])
+                row["risk"] = review.get("level", review.get("error"))
+                row["tests"] = [t["sf"] for t in review.get("tests", ())][:5]
+                related = sorted(by_file.get((name, row["file"]), ()))
+                if related:
+                    row["contracts"] = related[:5]
+    return reports.context(items, result["sources"], token_budget)
+
+
+@_tool
+def grafit_feedback(question: str, node_id: str, useful: bool, project: str = "") -> dict:
+    """Отметить результат поиска как полезный или ошибочный. Сохраняются хеш запроса, id и оценка."""
+    graph, name = _graph(project or None)
+    node_id = node_id.removeprefix("@id:")
+    if not nav.resolve_node(graph, "@id:" + node_id):
+        raise ValueError("В проекте нет такого node_id")
+    return reports.feedback(name, question, node_id, useful)
+
+
+@functools.lru_cache(maxsize=32)
+def _validated(fn):
+    from pydantic import validate_call
+    return validate_call(fn)
+
+
+@_tool
+def grafit_batch(calls: list[dict]) -> dict:
+    """До 10 независимых запросов в указанном порядке: [{\"tool\":\"tests\",\"arguments\":{\"symbol\":\"Foo\"}}].
+    Только включённые инструменты чтения. Ошибка одного не отменяет остальные."""
+    if not 1 <= len(calls) <= 10:
+        raise ValueError("Нужно 1…10 запросов")
+    results = []
+    for call in calls:
+        name = "grafit_" + str(call.get("tool", "")).removeprefix("grafit_")
+        args = call.get("arguments", {})
+        if name not in _TOOLS or name in ("grafit_batch", "grafit_feedback") or not isinstance(args, dict):
+            results.append({"tool": name, "error": "Недоступный инструмент или неверные arguments"})
+            continue
+        try:
+            value = _validated(_TOOLS[name])(**args)
+            if isinstance(value, str) and (args.get("output") == "json" or name == "grafit_context"):
+                value = json.loads(value)
+            results.append({"tool": name, "result": value})
+        except Exception as ex:
+            # Граница независимого MCP-вызова: не прерывать оставшиеся запросы.
+            results.append({"tool": name, "error": str(ex)})
+    return {"results": results}
 
 
 def main():

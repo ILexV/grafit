@@ -3,7 +3,8 @@
 Общее ядро для grafit_tests / grafit_impact / grafit_trace (и резолвера explain/find_path).
 Чистый граф — без эмбеддингов. Направление рёбер (проверено на реальном графе):
   contains/method/defines : контейнер → член (файл → символ, класс → метод)
-  calls                   : caller → callee   (A вызывает B ⇒ A зависит от B)
+  calls / calls_ts         : caller → callee (AST / подтверждено компилятором TypeScript)
+  calls_inferred           : предполагаемый вызов (например, реализация через DI)
   references/imports*     : потребитель → цель (A использует B)
   implements/inherits     : потомок → база
 Поэтому «кто сломается при изменении X» = ВХОДЯЩИЕ в X (dependents);
@@ -14,11 +15,13 @@ import re
 from . import common
 
 # Зависимостные рёбра: A -rel-> B означает «A зависит от B».
-DEPENDENCY_RELS = {"calls", "references", "imports", "imports_from", "implements", "inherits"}
+CALL_RELS = {"calls_ts", "calls"}
+DEPENDENCY_RELS = CALL_RELS | {"calls_inferred", "references", "imports", "imports_from",
+                              "re_exports", "implements", "inherits"}
 # Контейнер → член (определение/вложенность).
 CONTAINMENT_RELS = {"contains", "method", "defines"}
 # Следование потоку вперёд (references шумные — opt-in отдельно).
-FLOW_RELS = {"calls", "method", "contains"}
+FLOW_RELS = CALL_RELS | {"calls_inferred", "method", "contains"}
 # Выводные связи (по смыслу/LLM) — по умолчанию вне impact/trace.
 SOFT_RELS = {"conceptually_related_to", "semantically_similar_to", "shares_data_with", "rationale_for"}
 
@@ -31,11 +34,44 @@ def _norm(s: str) -> str:
     return (s or "").strip().lstrip(".").rstrip("()").lower()
 
 
-def _candidates(graph, symbol: str, limit: int = 40):
-    return graph.query(
-        "MATCH (n:Entity) WHERE toLower(n.label) = toLower($s) OR n.label CONTAINS $s "
-        "RETURN n.id, n.label, n.file_type, n.source_file, n.source_location LIMIT $lim",
-        params={"s": symbol, "lim": limit}).result_set
+_NODE_COLS = "RETURN n.id, n.label, n.file_type, n.source_file, n.source_location"
+_FILE_SELECTOR = re.compile(r"(.+?)(?<!:):(?:L?(\d+):)?([^:]+)")
+
+
+def _lookup(graph, symbol: str, limit: int):
+    """(кандидаты, нормализованное имя, точечный селектор). Не ослабляем селектор
+    при промахе: ни перехода на подстроку, ни повторного поиска по всему проекту."""
+    symbol = symbol.strip()
+    if symbol.startswith("@id:"):
+        nid = symbol[4:]
+        rows = graph.query(f"MATCH (n:Entity {{id:$id}}) {_NODE_COLS}",
+                           params={"id": nid}).result_set if nid else []
+        return rows, _norm(rows[0][1]) if rows else "", True
+
+    sel = _FILE_SELECTOR.fullmatch(symbol)
+    sf, line, label = sel.groups() if sel else (None, None, symbol)
+    sn = _norm(label)
+    if not sn:
+        return [], sn, bool(sel)
+    # Лимит подстрочного поиска не должен отрезать ни определения, ни reference-узлы.
+    where = "toLower(n.label) IN $forms"
+    params = {"forms": [sn, sn + "()", "." + sn, "." + sn + "()"]}
+    if sf:
+        where += " AND n.source_file = $sf"
+        params["sf"] = sf.replace("\\", "/").removeprefix("./")
+    rows = common.query_all(graph, f"MATCH (n:Entity) WHERE {where} {_NODE_COLS}", "n.id", params)
+    if line:
+        rows = [c for c in rows if (m := re.search(r"\d+", str(c[4]))) and int(m[0]) == int(line)]
+    if sel:
+        # Foo и foo могут быть разными объявлениями в одном модуле.
+        same_case = [c for c in rows if _bare(c[1]) == _bare(label)]
+        return same_case or rows, sn, True
+    if not rows:
+        rows = graph.query(
+            "MATCH (n:Entity) WHERE toLower(n.label) = toLower($s) OR n.label CONTAINS $s "
+            f"{_NODE_COLS} ORDER BY n.id LIMIT $lim",
+            params={"s": symbol, "lim": limit}).result_set
+    return rows, sn, False
 
 
 # Рёбра «только потребление»: узел, у которого ВСЕ рёбра такие, — reference-фрагмент
@@ -75,13 +111,13 @@ def resolve_node(graph, symbol: str, limit: int = 40) -> dict | None:
     Сравнение нормализованное ('.Foo()' == 'Foo()' == 'Foo'). Одноимённые reference-узлы
     (per-file дубликаты, что graphify плодит на каждый файл-потребитель) и стабы НЕ считаются
     равноправными кандидатами с определением: они штрафуются в ранжировании и не раздувают
-    n_candidates/ambiguous. Возвращает dict (match, n_candidates, fragments, ambiguous).
+    n_candidates/ambiguous. Селекторы @id:<id>, путь:имя, путь:строка:имя фиксируют
+    конкретный узел. ids — стартовые узлы обратного обхода с учётом селектора.
     """
-    rs = _candidates(graph, symbol, limit)
+    rs, sn, scoped = _lookup(graph, symbol, limit)
     if not rs:
         return None
-    sn = _norm(symbol)
-    relmap = _rel_map(graph, [c[0] for c in rs])
+    relmap = _rel_map(graph, [c[0] for c in rs]) if len(rs) > 1 or not scoped else {}
 
     def key(c):
         _id, label, ft, sf, _loc = c
@@ -90,24 +126,29 @@ def resolve_node(graph, symbol: str, limit: int = 40) -> dict | None:
                 1 if common.is_test_path(sf) else 0,
                 _FT_RANK.get(ft, 4), 0 if _loc else 1, len(sf or ""))
 
-    nid, label, ft, sf, loc = sorted(rs, key=key)[0]
+    nid, label, ft, sf, loc = min(rs, key=key)
     exact = _norm(label) == sn
     exact_all = [c for c in rs if _norm(c[1]) == sn]
     if exact_all:
         real = [c for c in exact_all if not _is_fragment(c, relmap)]
         frags = len(exact_all) - len(real)
         defs = [c for c in real if not common.is_test_path(c[3])]
-        alternatives = [{"label": c[1], "ft": c[2], "sf": c[3]}
-                        for c in defs if c[0] != nid and c[3]][:3]
+        others = defs
         n_candidates = max(1, len(real))
         ambiguous = len(defs) > 1
     else:  # резолв по подстроке — сохраняем прежнее поведение
         frags = 0
-        alternatives = [{"label": c[1], "ft": c[2], "sf": c[3]}
-                        for c in rs if c[0] != nid and c[3]][:3]
+        others = rs
         n_candidates = len(rs)
         ambiguous = len(rs) > 1
+    alternatives = [{"id": c[0], "label": c[1], "ft": c[2], "sf": c[3], "loc": c[4]}
+                    for c in others if c[0] != nid and c[3]][:3]
+    ids = [nid]
+    if not scoped and exact:
+        ids.extend(c[0] for c in sorted(exact_all, key=lambda c: common.is_test_path(c[3]))
+                   if c[0] != nid)
     return {"id": nid, "label": label, "ft": ft, "sf": sf, "loc": loc,
+            "scoped": scoped, "ids": ids,
             "match": "exact" if exact else "substring",
             "n_candidates": n_candidates, "fragments": frags,
             "ambiguous": ambiguous, "alternatives": alternatives}
@@ -118,17 +159,11 @@ def definition_ids(graph, symbol: str) -> list[str]:
 
     Для impact/tests объединяем зависимости по всем одноимённым узлам: один символ часто
     фрагментирован на несколько узлов (тип/энум/функция в разных файлах, в т.ч. тест-скоуп),
-    и полнота важнее «канонического» узла. Fallback на лучший резолв, если точных нет.
+    и полнота важнее «канонического» узла. Для явного селектора или при совпадении
+    только по подстроке — один выбранный узел.
     """
-    rs = _candidates(graph, symbol)
-    sn = _norm(symbol)
-    exact = [c for c in rs if _norm(c[1]) == sn]
-    if exact:
-        # не-тестовые первыми (для стабильности), но включаем все
-        exact.sort(key=lambda c: 1 if common.is_test_path(c[3]) else 0)
-        return [c[0] for c in exact]
     best = resolve_node(graph, symbol)
-    return [best["id"]] if best else []
+    return best["ids"] if best else []
 
 
 def _hop_query(direction: str) -> str:
@@ -141,8 +176,13 @@ def _hop_query(direction: str) -> str:
             "RETURN a.id AS parent, r.relation AS rel, m.id, m.label, m.file_type, m.source_file")
 
 
+# При нескольких рёбрах к одному узлу не теряем более сильное свидетельство.
+_EDGE_ORDER = {"calls_ts": 0, "calls": 1, "references": 2, "imports": 3, "imports_from": 4,
+               "calls_inferred": 9}
+
+
 def expand(graph, start_ids, direction: str = "out", rels=None,
-           max_hops: int = 2, node_cap: int = 40):
+           max_hops: int = 2, node_cap: int | None = 40, stop_id: str | None = None):
     """Послойный BFS с фильтром relation и направлением. Возвращает (rows, truncated).
 
     rows: список {hop, parent, rel, id, label, file_type, source_file}; узлы дедуплицированы
@@ -151,8 +191,9 @@ def expand(graph, start_ids, direction: str = "out", rels=None,
     """
     rels = list(rels or [])
     all_rels = not rels
-    seen = set(start_ids)
     frontier = list(start_ids)
+    seen = set(frontier)
+    inferred = set()
     out = []
     truncated = False
     dirs = ["in", "out"] if direction == "both" else [direction]
@@ -161,19 +202,24 @@ def expand(graph, start_ids, direction: str = "out", rels=None,
             break
         nextf = []
         for d in dirs:
-            rsq = graph.query(_hop_query(d),
-                              params={"ids": frontier, "rels": rels, "all": all_rels}).result_set
+            rsq = common.query_all(graph, _hop_query(d), "parent, m.id, rel",
+                                   {"ids": frontier, "rels": rels, "all": all_rels})
+            rsq.sort(key=lambda row: (row[0] in inferred, _EDGE_ORDER.get(row[1], 5)))
             for parent, rel, nid, label, ft, sf in rsq:
                 if nid in seen:
                     continue
-                if len(out) >= node_cap:
+                if node_cap is not None and len(out) >= node_cap:
                     truncated = True
                     break
                 seen.add(nid)
                 nextf.append(nid)
+                if parent in inferred or common.relation_kind(rel) == "inferred":
+                    inferred.add(nid)
                 out.append({"hop": hop, "parent": parent, "rel": rel, "id": nid,
                             "label": label, "file_type": ft, "source_file": sf,
-                            "direction": d})
+                            "direction": d, "inferred": nid in inferred})
+                if nid == stop_id:
+                    return out, False
             if truncated:
                 break
         if truncated:
@@ -199,7 +245,8 @@ def shortest_path(graph, a_id: str, b_id: str, max_hops: int = 6):
             params={"a": a_id, "b": b_id}).result_set
         if rs and rs[0][0]:
             labels = rs[0][0]
-            rels = [{"rel": r, "bridge": False} for r in (rs[0][1] or [])]
+            rels = [{"rel": r, "bridge": False, "reverse": arrow.startswith("<")}
+                    for r in (rs[0][1] or [])]
             if best is None or len(labels) < len(best[0]):
                 best = (labels, rels)
     return best
@@ -242,10 +289,8 @@ def convention_links(graph, label: str, canonical: bool = False) -> list[dict]:
     if not cands:
         return []
     names = list({t for _, t in cands})
-    rs = graph.query(
-        "MATCH (n:Entity) WHERE n.label IN $names "
-        "RETURN n.id, n.label, n.file_type, n.source_file, n.source_location",
-        params={"names": names}).result_set
+    rs = common.query_all(graph, f"MATCH (n:Entity) WHERE n.label IN $names {_NODE_COLS}",
+                          "n.id", {"names": names})
     relmap = _rel_map(graph, [r[0] for r in rs]) if canonical else {}
     bylabel: dict = {}
     for nid, lbl, ft, sf, loc in rs:
@@ -269,16 +314,14 @@ def impact_category(label: str, sf: str, ft: str) -> str:
     """Категория зависимого узла для impact: tests|frontend|docs|contract|backend|other."""
     if common.is_test_path(sf):
         return "tests"
-    s = sf or ""
-    if s.startswith("frontend/") or s.endswith((".ts", ".tsx", ".vue", ".jsx")):
-        return "frontend"
-    if (ft or "") in ("document", "concept", "rationale"):
+    if ft in ("document", "concept", "rationale"):
         return "docs"
-    if _CONTRACT_RE.search(label or "") or _CONTRACT_RE.search(s):
+    layer = common.layer_of(sf)
+    if layer == "frontend":
+        return layer
+    if _CONTRACT_RE.search(label or "") or _CONTRACT_RE.search(sf or ""):
         return "contract"
-    if (ft or "") == "code":
-        return "backend"
-    return "other"
+    return layer or "other"
 
 
 # --- форматтеры (чистые строко-строители; используют MCP и CLI; шапку свежести
@@ -293,14 +336,22 @@ def resolved_hdr(name: str, verb: str, r: dict) -> str:
     hdr = f"[{name}] {verb}: {r['label']} ({r['ft']}, {r['sf']}:{r['loc']}){amb}"
     alts = r.get("alternatives") or []
     if r.get("ambiguous") and alts:
-        items = "; ".join(f"{a['label']} ({a['ft']}, {a['sf']})" for a in alts)
-        hdr += f"\n  ещё кандидаты: {items}  — уточни project/точное имя/путь"
+        items = "; ".join(f"{a['label']} ({a['ft']}, {a['sf']}:{a.get('loc')}, @id:{a.get('id')})"
+                          for a in alts)
+        scope = "все одноимённые узлы" if len(r.get("ids", ())) > 1 else "один узел"
+        hdr += (f"\n  обход: {scope}; основной @id:{r['id']}; ещё кандидаты: {items}"
+                " — уточни @id:<id> или путь:строка:символ")
     return hdr
 
 
 def _mark(rel: str):
-    struct = common.relation_kind(rel) == "structural"
-    return ("─" if struct else "⋯", "" if struct else " (inferred)")
+    if rel == "calls_ts":
+        return "─", " (подтверждено компилятором TypeScript)"
+    if rel == "calls":
+        return "─", " (AST)"
+    if common.relation_kind(rel) == "inferred":
+        return "⋯", " (inferred)"
+    return "─", ""
 
 
 def render_tree(root_id, root_label, rows, max_lines: int = 40) -> list[str]:
@@ -321,63 +372,102 @@ def render_tree(root_id, root_label, rows, max_lines: int = 40) -> list[str]:
     return lines
 
 
-def format_tests(graph, name: str, symbol: str, max_hops: int = 2) -> list[str]:
+def test_hits(graph, symbol: str | dict, max_hops: int = 3) -> list[dict]:
+    """Одна лучшая связь на тестовый файл. Ищем ПОТРЕБИТЕЛЕЙ, не соседей в обе
+    стороны: тест зависимости не тестирует сам символ. Идём до max_hops даже если
+    на первом уровне уже есть тесты. Учитываем и импорты содержащего файла."""
+    r = resolve_node(graph, symbol) if isinstance(symbol, str) else symbol
+    if not r:
+        return []
+    rows, _ = expand(graph, r.get("ids") or [r["id"]], "in", DEPENDENCY_RELS | CONTAINMENT_RELS,
+                     max_hops=max_hops, node_cap=None)
+    byfile = {}
+    for row in rows:
+        sf = row["source_file"]
+        if not common.is_test_path(sf):
+            continue
+        confidence = "inferred" if row["inferred"] else "direct" if row["hop"] == 1 else "indirect"
+        if sf not in byfile or (byfile[sf]["confidence"] == "inferred" and confidence != "inferred"):
+            byfile[sf] = {"sf": sf, "depth": row["hop"], "relation": row["rel"],
+                          "label": row["label"], "confidence": confidence}
+    for c in convention_links(graph, r["label"], canonical=True):
+        sf = c["source_file"]
+        if c["rel"] == "tested_by" and sf and sf not in byfile:
+            byfile[sf] = {"sf": sf, "depth": 1, "relation": "tested_by", "label": c["label"],
+                          "confidence": "inferred"}
+    return sorted(byfile.values(), key=lambda t: (t["confidence"] == "inferred", t["depth"], t["sf"]))
+
+
+def format_tests(graph, name: str, symbol: str, max_hops: int = 3) -> list[str]:
     r = resolve_node(graph, symbol)
     if not r:
         return [f"[{name}] символ '{symbol}' не найден"]
-    ids = definition_ids(graph, symbol) or [r["id"]]
-    rows, _ = expand(graph, ids, "both",
-                     DEPENDENCY_RELS | CONTAINMENT_RELS, max_hops=max_hops)
-    tests = [x for x in rows if common.is_test_path(x["source_file"])]
     out = [resolved_hdr(name, "tests", r)]
-    byfile: dict = {}
-    for t in sorted(tests, key=lambda x: x["hop"]):
-        byfile.setdefault(t["source_file"], t)
-    for sf, t in byfile.items():
-        out.append(f"  ─ {t['rel']} ({t['hop']} hop)  {t['label']}  ({sf})")
-    # convention: класс XTests, даже если ребра в графе нет
-    conv = [c for c in convention_links(graph, r["label"], canonical=True)
-            if c["rel"] == "tested_by" and c["source_file"] not in byfile]
-    for c in conv:
-        out.append(f"  ⋯ tested_by (by naming)  {c['label']}  ({c['source_file']})")
-    if not tests and not conv:
-        out.append(f"прямых тестовых связей ≤{max_hops} hops нет")
+    kinds = {"direct": "прямой", "indirect": "косвенный", "inferred": "предположительный"}
+    hits = test_hits(graph, r, max_hops)
+    for t in hits:
+        rel, confidence = t["relation"], t["confidence"]
+        mark = "⋯" if confidence == "inferred" else "─"
+        note = " (by naming)" if rel == "tested_by" else _mark(rel)[1]
+        out.append(f"  {mark} {kinds[confidence]} · {rel}{note} ({t['depth']} hop)  "
+                   f"{t['label']}  ({t['sf']})")
+    if not hits:
+        out.append(f"тестовых связей ≤{max_hops} hops не найдено")
     return out
 
 
-def format_impact(graph, name: str, symbol: str, max_hops: int = 2) -> list[str]:
+def impact_rows(graph, resolved: dict, max_hops: int = 2) -> list[dict]:
+    """Все потребители в порядке обхода, затем конвенции. Общий порядок для JSON и текста."""
+    ids = resolved.get("ids") or [resolved["id"]]
+    deps, _ = expand(graph, ids, "in", DEPENDENCY_RELS, max_hops=max_hops, node_cap=None)
+    seen = {d["id"] for d in deps}
+    for c in convention_links(graph, resolved["label"], canonical=True):
+        if c["id"] not in seen:
+            c.update(parent=resolved["id"], direction="naming", inferred=True, hop=1)
+            deps.append(c)
+    for d in deps:
+        d["category"] = impact_category(d["label"], d["source_file"], d["file_type"])
+    return deps
+
+
+def format_impact(graph, name: str, symbol: str, max_hops: int = 2,
+                  offset: int = 0, limit: int = 40) -> list[str]:
     r = resolve_node(graph, symbol)
     if not r:
         return [f"[{name}] символ '{symbol}' не найден"]
-    ids = definition_ids(graph, symbol) or [r["id"]]
-    deps, trunc = expand(graph, ids, "in", DEPENDENCY_RELS, max_hops=max_hops)
-    defs, _ = expand(graph, ids, "in", CONTAINMENT_RELS, max_hops=1)
+    ids = r.get("ids") or [r["id"]]
+    deps = impact_rows(graph, r, max_hops)
+    defs, _ = expand(graph, ids, "in", CONTAINMENT_RELS, max_hops=1, node_cap=None)
     out = [resolved_hdr(name, "impact", r)]
     if defs:
-        out.append("определён в:  " + " · ".join(f"{d['label']} ({d['rel']})" for d in defs[:5]))
-    if deps:
-        groups: dict = {}
-        for d in deps:
-            groups.setdefault(impact_category(d["label"], d["source_file"], d["file_type"]), []).append(d)
-        tail = "  (+обход усечён)" if trunc else ""
-        out.append(f"зависят (≤{max_hops} hops, {len(deps)}){tail}:")
-        for cat in ("tests", "frontend", "backend", "contract", "docs", "other"):
-            items = groups.get(cat)
-            if not items:
-                continue
-            shown = items[:10]
-            extra = f"  (+{len(items) - len(shown)} ещё)" if len(items) > len(shown) else ""
-            out.append(f"  {cat} ({len(items)}):  " + " · ".join(i["label"] for i in shown) + extra)
-    # convention: ломаются по конвенции (handler у Command, impl у интерфейса, XTests),
-    # даже если ребра в графе нет
-    seen_ids = {d["id"] for d in deps}
-    conv = [c for c in convention_links(graph, r["label"], canonical=True) if c["id"] not in seen_ids]
-    if conv:
-        out.append("по конвенции (by naming):")
-        for c in conv:
-            out.append(f"  ⋯ {c['rel']}  {c['label']}  ({c['source_file']})")
-    if not deps and not conv:
-        out.append(f"зависимостей ≤{max_hops} hops не найдено")
+        out.append("определён в:  " + " · ".join(f"{d['label']} ({d['rel']})" for d in defs))
+    if not deps:
+        return out + [f"зависимостей ≤{max_hops} hops не найдено"]
+
+    # Единая стабильная страница по всем категориям, включая конвенции. Сначала
+    # ближайшие зависимости: не тратим всю первую страницу на одну большую группу.
+    offset, limit = max(0, int(offset)), max(1, int(limit))
+    total = len(deps)
+    page = deps[offset:offset + limit]
+    out.append(f"зависят (≤{max_hops} hops): показано {len(page)} из {total}, offset={offset}, limit={limit}")
+    groups: dict = {}
+    for d in page:
+        cat = "naming" if d["direction"] == "naming" else d["category"]
+        groups.setdefault(cat, []).append(d)
+    for cat in ("tests", "frontend", "backend", "contract", "docs", "other", "naming"):
+        items = groups.get(cat)
+        if not items:
+            continue
+        title = "по конвенции (by naming)" if cat == "naming" else cat
+        out.append(f"  {title} ({len(items)}):")
+        for d in items:
+            mark, note = _mark(d["rel"])
+            if d.get("inferred") and mark != "⋯":
+                mark, note = "⋯", note + " (inferred path)"
+            hops = f" · {d['hop']} hop" if cat != "naming" else ""
+            out.append(f"    {mark} {d['rel']}{note}{hops}  {d['label']}  ({d['source_file']})")
+    if offset + len(page) < total:
+        out.append(f"далее: offset={offset + len(page)}, limit={limit}")
     return out
 
 
@@ -437,11 +527,13 @@ def _endpoint_alts(graph, node: dict) -> list[tuple]:
     return alts
 
 
-def _instances(graph, label: str) -> list[str]:
-    """ID всех узлов того же логического символа (нормализованное имя), включая
-    file-scoped reference-фрагменты. _bare убирает скобки/точки для CONTAINS-поиска."""
-    ln = _norm(label)
-    return [c[0] for c in _candidates(graph, _bare(label)) if _norm(c[1]) == ln]
+def _instances(graph, node: dict) -> list[str]:
+    """Повторная склейка по метке недопустима для явно выбранного узла."""
+    if node.get("scoped"):
+        return [node["id"]]
+    if node.get("ids") and node.get("match") == "exact":
+        return node["ids"]
+    return definition_ids(graph, node["label"])
 
 
 def _instance_path(graph, a: dict, b: dict, max_hops: int = 6):
@@ -452,8 +544,8 @@ def _instance_path(graph, a: dict, b: dict, max_hops: int = 6):
     считается на сервере (shortestPath по спискам id). Рёбра реальные → bridge=False,
     путь чистый directed (не составной). Возвращает (labels, rels) или None.
     """
-    aids, bids = _instances(graph, a["label"]), _instances(graph, b["label"])
-    if not aids or not bids:
+    aids, bids = _instances(graph, a), _instances(graph, b)
+    if not aids or not bids or len(aids) == len(bids) == 1:
         return None
     h = int(max_hops)
     best = None
@@ -467,7 +559,8 @@ def _instance_path(graph, a: dict, b: dict, max_hops: int = 6):
             params={"aids": aids, "bids": bids}).result_set
         if rs and rs[0][0]:
             labels = rs[0][0]
-            rels = [{"rel": r, "bridge": False} for r in (rs[0][1] or [])]
+            rels = [{"rel": r, "bridge": False, "reverse": arrow.startswith("<")}
+                    for r in (rs[0][1] or [])]
             if best is None or len(labels) < len(best[0]):
                 best = (labels, rels)
     return best
@@ -538,6 +631,28 @@ def _logical_neighbors(graph, label: str, fanout: int = 300):
     return out
 
 
+def _id_path(graph, a: dict, b: dict, max_hops: int, *, calls_only: bool):
+    """BFS по id без склейки меток. Для trace — строго caller → callee;
+    для составного маршрута с явными селекторами — реальные рёбра в обе стороны."""
+    rels = CALL_RELS if calls_only else DEPENDENCY_RELS | CONTAINMENT_RELS
+    rows, _ = expand(graph, [a["id"]], "out" if calls_only else "both", rels,
+                     max_hops=max_hops, node_cap=None, stop_id=b["id"])
+    if not rows or rows[-1]["id"] != b["id"]:
+        return None
+    by_id = {x["id"]: x for x in rows}
+    labels, edges = [], []
+    cur = b["id"]
+    while cur != a["id"]:
+        row = by_id[cur]
+        labels.append(row["label"])
+        edges.append({"rel": row["rel"], "bridge": False, "reverse": row["direction"] == "in"})
+        cur = row["parent"]
+    labels.append(a["label"])
+    labels.reverse()
+    edges.reverse()
+    return labels, edges
+
+
 def compose_path(graph, a: dict, b: dict, max_hops: int = 6, label_cap: int = 2000):
     """Tier-3 fallback: собрать путь a→b, трактуя одноимённые узлы как ОДИН логический
     символ (схлопывание фрагментов). Двунаправленный BFS по нормализованным меткам через
@@ -549,6 +664,8 @@ def compose_path(graph, a: dict, b: dict, max_hops: int = 6, label_cap: int = 20
     посередине) держит латентность в узде на плотном графе. Слабее по направлению —
     переходы помечаются composed (направление приблизительное). Возвращает (labels, rels)|None.
     """
+    if a.get("scoped") or b.get("scoped"):
+        return _id_path(graph, a, b, max_hops, calls_only=False)
     start_n, goal_n = _norm(a["label"]), _norm(b["label"])
     if start_n == goal_n:
         return None
@@ -611,11 +728,20 @@ def render_path(name: str, path) -> str:
     ⋯rel→ производный переход (by-naming мост, in_file или составной canonical-хоп)."""
     labels, rels = path
     s = labels[0]
+    notes = {}
     for i, r in enumerate(rels):
-        mark = "⋯" if r.get("bridge") else "─"
-        s += f"  {mark}{r['rel']}→  {labels[i + 1]}"
+        rel = r["rel"]
+        mark, note = _mark(rel)
+        if r.get("bridge"):
+            mark = "⋯"
+        elif note:
+            notes[rel] = note
+        arrow = f"←{rel}{mark}" if r.get("reverse") else f"{mark}{rel}→"
+        s += f"  {arrow}  {labels[i + 1]}"
     derived = list(dict.fromkeys(r["rel"] for r in rels if r.get("bridge")))
     suffix = f"   (⋯ производные: {', '.join(derived)})" if derived else ""
+    if notes:
+        suffix += "   " + " · ".join(rel + note for rel, note in notes.items())
     if any(r.get("composed") for r in rels):
         suffix += "   (составной путь — направление приблизительное)"
     return f"[{name}] {s}{suffix}"
@@ -628,10 +754,11 @@ def related_hint(graph, node_id: str, label: str, limit: int = 8) -> list[str]:
     for c in convention_links(graph, label)[:limit]:
         lines.append(f"  ⋯{c['rel']}→ {c['label']}  ({c['source_file']})  (by naming)")
     rows, _ = expand(graph, [node_id], "both",
-                     {"references", "imports", "imports_from", "calls"}, max_hops=1, node_cap=limit)
+                     DEPENDENCY_RELS, max_hops=1, node_cap=limit)
     for x in rows[:limit]:
-        edge = f"─{x['rel']}→" if x["direction"] == "out" else f"←{x['rel']}─"
-        lines.append(f"  {edge} {x['label']}  ({x['source_file']})")
+        mark, note = _mark(x["rel"])
+        edge = f"{mark}{x['rel']}→" if x["direction"] == "out" else f"←{x['rel']}{mark}"
+        lines.append(f"  {edge} {x['label']}  ({x['source_file']}){note}")
     return lines
 
 
@@ -644,15 +771,19 @@ def format_trace(graph, name: str, source: str, max_hops: int = 4,
         rt = resolve_node(graph, target)
         if not rt:
             return [f"[{name}] цель '{target}' не найдена"]
+        calls = _id_path(graph, rs, rt, max_hops, calls_only=True)
+        if calls:
+            return [render_path(name, calls)]
         path = find_route(graph, rs, rt, max_hops=max_hops)
         if not path:
             out = [f"[{name}] путь {rs['label']} → {rt['label']} не найден (≤{max_hops})"]
             hint = related_hint(graph, rs["id"], rs["label"])
             if hint:
-                out.append("прямого пути нет; связано с источником:")
+                out.append("связи с источником (НЕ поток вызовов):")
                 out.extend(hint)
             return out
-        return [render_path(name, path)]
+        return [f"[{name}] НЕ поток вызовов: направленной цепочки вызовов ≤{max_hops} не найдено. "
+                "Связь в графе:", render_path(name, path)]
     rels = set(FLOW_RELS) | ({"references"} if with_references else set())
     rows, trunc = expand(graph, [rs["id"]], "out", rels, max_hops=max_hops)
     out = [f"[{name}] trace ↓ {rs['label']} ({'/'.join(sorted(rels))}, ≤{max_hops})"]

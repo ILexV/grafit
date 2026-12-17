@@ -84,7 +84,7 @@ def run(path=None, graphs=None, host="localhost", port=6399, threads=4, log=prin
             res = search.search_ex(g, emb.query(it[key]), it[key], k=max(KS), kind="prod")
             rows = _search_rows(res)
             rec[key] = first_rank(rows, it["expect"])
-            rec[key + "_strong"] = search.match_quality(res["best_dist"], res.get("bg_dist")) == "strong"
+            rec[key + "_strong"] = search.result_quality(res) == "strong"
             rec[key + "_top_ok"] = bool(rows) and row_matches(*rows[0][:2], it["expect"], rows[0][2])
         with tempfile.TemporaryDirectory() as tmp:
             f = Path(tmp) / it["file"]
@@ -108,7 +108,7 @@ def run(path=None, graphs=None, host="localhost", port=6399, threads=4, log=prin
         for q in bench["none"]["q"]:
             res = search.search_ex(g, emb.query(q), q, k=max(KS), kind="prod")
             out["none"].append({"graph": gname, "q": q,
-                                "quality": search.match_quality(res["best_dist"], res.get("bg_dist"))})
+                                "quality": search.result_quality(res)})
     return out
 
 

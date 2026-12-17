@@ -19,7 +19,7 @@
 """
 from __future__ import annotations
 import re
-from . import common, nav
+from . import common, nav, ranking
 
 # Столбцы узла-кандидата (порядок фиксирован — на него опираются форматтеры/фильтры).
 _COLS = "node.id, node.label, node.file_type, node.source_file, node.source_location, node.text"
@@ -232,14 +232,7 @@ def code_part(label: str | None, sf: str | None, text: str | None) -> str:
     """Код объявления из текста узла (label | сниппет | доки | путь | …): без имени, хвоста с
     путём и того, что после первой пустой строки, — сниппет берёт 12 строк, и у короткой
     константы большую часть занимает соседний код (у копий percentFormatter он разный)."""
-    t = text or ""
-    head = (label or "") + " | "
-    if t.startswith(head):
-        t = t[len(head):]
-    path = (sf or "").replace("/", " ").replace(".", " ")
-    cut = t.rfind(" | " + path) if path else -1
-    t = t[:cut] if cut > 0 else t
-    return t.split("\n\n", 1)[0]
+    return ranking.body_text(label, sf, text).split("\n\n", 1)[0]
 
 
 def is_copy(a, b) -> bool:
@@ -366,8 +359,8 @@ def split_near(rows, threshold: float, k: int) -> tuple[list, list]:
 def similar(graph, symbol: str, k: int = 6, threshold: float = 0.10,
             kind: str = "auto", reranker=None) -> dict | None:
     """Найти near-duplicate узлы для символа (node-to-node). Возвращает dict с резолвом,
-    кандидатами в пределах порога [(id,label,ft,sf,loc,text,dist,jaccard)] и near — ближайшими
-    за порогом (добор до k), или None, если символ не найден.
+    кандидатами [(id,label,ft,sf,loc,text,dist,jaccard)] и near — связанным кодом без
+    достаточного сходства тел или за порогом (добор до k), или None, если символ не найден.
 
     Фильтрация: self, generic/framework-шум, ОДИН source_file (co-location), прямые LINK-связи.
     reranker (опц.) пересортировывает оставшихся по кросс-энкодеру."""
@@ -384,14 +377,8 @@ def similar(graph, symbol: str, k: int = 6, threshold: float = 0.10,
     atypes = [r["label"]] if is_type else (own or file_types(graph, r["sf"]))
     out = _filter_near(graph, qvec, r["id"], r["label"], r["sf"], linked, k, kind,
                        anchor_types=atypes, anchor_is_type=is_type)
-    out, copies = _collapse_rows(out)
-    dup, near = split_near(out, threshold, k)
-    if reranker is not None and dup:
-        dup = _rerank_pairs(reranker, node_text(graph, r["id"]) or r["label"], dup)
-    # Второй сигнал: Jaccard шинглов anchor↔кандидат — копипаст (высокий) vs семантика (низкий)
-    ash = shingles(node_text(graph, r["id"]))
-    j = lambda rows: [(*row, jaccard(ash, shingles(row[5]))) for row in rows]
-    return {"resolved": r, "candidates": j(dup), "near": j(near), "kind": kind, "copies": copies}
+    anchor = {**r, "text": node_text(graph, r["id"])}
+    return {"resolved": r, **_similar_result(out, anchor, threshold, k, kind, reranker)}
 
 
 def _collapse_rows(rows):
@@ -459,13 +446,59 @@ def similar_to_text(graph, qvec, anchor: dict, k: int = 6, threshold: float = 0.
     out = _filter_near(graph, qvec, None, anchor["label"], anchor["sf"], set(), k, kind,
                        anchor_types=[anchor["label"]] if is_type else ftypes,
                        anchor_is_type=is_type)
-    out, copies = _collapse_rows(out)
-    dup, near = split_near(out, threshold, k)
+    return _similar_result(out, anchor, threshold, k, kind, reranker)
+
+
+_CALL = re.compile(r"\s*\(")
+
+
+def _shape(text):
+    """Шинглы с локальной нумерацией имён: переименование переменных не меняет форму.
+    Операторы, числа, строковые литералы, имена вызываемых методов и полей сохраняем."""
+    names = {}
+
+    def replace(m):
+        name = m.group()
+        if (_CALL.match(text, m.end()) or (m.start() and text[m.start() - 1] == ".")
+                or name[0] in "'\"`"):
+            return name
+        if name not in names:
+            names[name] = f"v{len(names)}"
+        return names[name]
+
+    return shingles(re.sub(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`[^`]*`|[a-zA-Z_]\w*""",
+                           replace, text))
+
+
+def _similar_result(rows, anchor, threshold, k, kind, reranker):
+    """Похожая предметная область сама по себе — не копипаст. Сравниваем именно
+    код, без общих частей путей и метаданных. Для коротких/отсутствующих сниппетов
+    шинглов недостаточно для отрицательного вывода, оставляем векторный критерий."""
+    rows, copies = _collapse_rows(rows)
+    close, far = split_near(rows, threshold, len(rows))
+    code = code_part(anchor["label"], anchor["sf"], anchor["text"])
+    ash = shingles(code)
+    shape = None
+    dup, near = [], []
+    for row in close:
+        body = code_part(row[1], row[3], row[5])
+        bsh = shingles(body)
+        j = jaccard(ash, bsh)
+        if j < .08 and min(len(ash), len(bsh)) >= 5:
+            if shape is None:
+                shape = _shape(code)
+            if jaccard(shape, _shape(body)) < .5:
+                near.append((*row, j))
+                continue
+        dup.append((*row, j))
+        if len(dup) == k:
+            break
     if reranker is not None and dup:
-        dup = _rerank_pairs(reranker, anchor["text"], dup)
-    ash = shingles(anchor["text"])
-    j = lambda rows: [(*row, jaccard(ash, shingles(row[5]))) for row in rows]
-    return {"candidates": j(dup), "near": j(near), "kind": kind, "copies": copies}
+        dup = _rerank_pairs(reranker, anchor["text"] or anchor["label"], dup)
+    room = k - len(dup)
+    for row in far[:max(0, room - len(near))]:
+        near.append((*row, jaccard(ash, shingles(code_part(row[1], row[3], row[5])))))
+    return {"candidates": dup, "near": near[:room], "kind": kind, "copies": copies}
 
 
 def _rerank_pairs(reranker, anchor_text, rows):
@@ -640,7 +673,7 @@ def _tag(literal: bool, jacc: float) -> str:
 
 
 def _similar_body(res: dict, threshold: float, label: str, root) -> list[str]:
-    """Тело ответа similar: вероятные дубли (≤ порога), затем ближайшие за порогом со score.
+    """Тело ответа similar: вероятные дубли, связанный код и ближайшие за порогом со score.
     Никогда не говорит «дублей нет»: код→код по эмбеддингу не видит дубль другой формы, поэтому
     пустой/слабый ответ всегда отправляет в find_existing (поиск по назначению словами)."""
     cands, near = res["candidates"], res["near"]
@@ -648,7 +681,7 @@ def _similar_body(res: dict, threshold: float, label: str, root) -> list[str]:
     out, cache = [], {}
 
     def row(mark, nid, lbl, ft, sf, loc, text, dist, jacc):
-        tag = f"[{_tag(jacc >= LITERAL_JACCARD, jacc)}]  " if mark == "≈" else ""
+        tag = f"[{_tag(jacc >= LITERAL_JACCARD, jacc)}]  " if mark == "≈" else f"[J={jacc:.2f}]  "
         out.append(f"\n  {mark}{dist:.4f}  {tag}{lbl} ({ft})  score {1 - dist:.2f}"
                    f"\n          {sf}:{loc}")
         out.extend(_snip(root, sf, loc, cache))
@@ -658,12 +691,17 @@ def _similar_body(res: dict, threshold: float, label: str, root) -> list[str]:
         for c in cands:
             row("≈", *c)
     else:
-        out.append(f"  в пределах порога dist≤{threshold} кандидатов нет — это НЕ значит, что "
+        out.append(f"  вероятных дублей при dist≤{threshold} не выявлено — это НЕ значит, что "
                    f"дублей нет")
-    if near:
-        out.append(f"\n  ближайшие за порогом (дубль по смыслу другой формы тоже лежит здесь — "
-                   f"проверь чтением):")
-        for c in near:
+    related = [c for c in near if c[6] <= threshold]
+    if related:
+        out.append("\n  связанный код — мало общего в теле, не считаем вероятным дублем:")
+        for c in related:
+            row("~", *c)
+    if len(related) < len(near):
+        out.append("\n  ближайшие за порогом (дубль по смыслу другой формы тоже лежит здесь — "
+                   "проверь чтением):")
+        for c in near[len(related):]:
             row("~", *c)
     if not cands and not near:
         out.append("  кандидатов нет совсем (фильтр kind/шум отсёк всё) — повтори с kind=all")
@@ -754,7 +792,11 @@ def format_similar_file(graph, name: str, root, sf: str, embed_passages, base: s
     for a, res in pairs:
         if not res["candidates"]:
             near = res["near"][:1]
-            clean.append(f"{a['label']} (~{near[0][6]:.3f} {near[0][1]})" if near else a["label"])
+            if near:
+                tag = "связанный код: " if near[0][6] <= threshold else ""
+                clean.append(f"{a['label']} ({tag}~{near[0][6]:.3f} {near[0][1]})")
+            else:
+                clean.append(a["label"])
             continue
         copies = res.get("copies") or {}
         out.append(f"\n■ {a['label']}  {sf}:{a['loc']}  — вероятные дубли: {len(res['candidates'])}")

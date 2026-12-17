@@ -1,11 +1,11 @@
-"""Ядро поиска grafit: вектор + лексика (full-text) → взвешенный RRF → фильтр/штраф → реранкер.
+"""Поиск grafit: вектор + full-text → RRF → имена, граф и BM25 по телу → реранкер.
 
 Строка результата: 0=id 1=label 2=file_type 3=source_file 4=source_location
 5=community_label 6=text 7=score (косинусная дистанция вектора; None — только лексика).
 """
 from __future__ import annotations
-import os, re
-from . import common
+import os
+from . import common, ranking
 
 _RERANK_PREF = [
     "jinaai/jina-reranker-v2-base-multilingual",
@@ -18,7 +18,11 @@ _COLS = ("node.id, node.label, node.file_type, node.source_file, "
 _VEC_Q = (f"CALL db.idx.vector.queryNodes('Entity','embedding',$cand, vecf32($q)) "
           f"YIELD node, score RETURN {_COLS}")
 _LEX_Q = (f"CALL db.idx.fulltext.queryNodes('Entity', $q) "
-          f"YIELD node, score RETURN {_COLS}")
+          f"YIELD node, score RETURN {_COLS} ORDER BY score DESC LIMIT $cand")
+_LINK_Q = ("MATCH (n:Entity)-[r:LINK]-(node:Entity) WHERE n.id IN $ids "
+           "AND r.relation IN $rels RETURN DISTINCT r.relation, n.id, "
+           "node.id, node.label, node.file_type, node.source_file, node.source_location, "
+           "node.community_label, node.text LIMIT $lim")
 
 
 def get_embedder(cfg, threads=4):
@@ -43,16 +47,58 @@ def get_reranker(threads=4):
     return TextCrossEncoder(model_name=name, threads=threads), name
 
 
-def _lexical(graph, question, cand):
-    """Full-text (RediSearch) по label+text; OR по токенам. [] если индекса нет."""
-    terms = [t for t in re.findall(r"\w+", question.lower(), re.UNICODE) if len(t) >= 3]
-    if not terms:
+def _lexical(graph, query, cand):
+    """Только токены, не сырой запрос с операторами RediSearch. Индекс необязателен."""
+    if not query.lexical:
         return []
-    q = " | ".join(dict.fromkeys(terms))
+    from redis import ResponseError
+    params = {"q": " | ".join(query.lexical), "cand": cand}
     try:
-        return graph.query(_LEX_Q, params={"q": q}).result_set[:cand]
-    except Exception:
-        return []  # индекс не создан / синтаксис — деградируем до чистого вектора
+        rows = graph.query(_LEX_Q, params=params).result_set
+    except ResponseError:
+        return []  # старый граф без full-text: BM25 останется по векторному пулу
+    # Часто используемое имя в чужих телах может занять весь пул. Отдельная
+    # выборка из поля label также находит составные имена по префиксу действия.
+    names = sorted(query.identifiers)
+    names.extend(w + "*" for w, term in query.alias.items()
+                 if term in query.actions and w.isascii() and len(w) >= 3)
+    if names:
+        params = {"q": "@label:(" + " | ".join(names[:48]) + ")", "cand": min(cand, 64)}
+        try:
+            found = graph.query(_LEX_Q, params=params).result_set
+        except ResponseError:
+            return rows  # не все версии индекса поддерживают полевой поиск
+        return [*found, *rows]
+    return rows
+
+
+def _neighborhood(graph, query, by_id, evidence, allowed):
+    """Один шаг от лучших совпадений по структурным рёбрам, одним запросом на пул."""
+    seeds = [nid for nid, e in evidence.items()
+             if e.hits and not e.auxiliary and not _is_file_node(by_id[nid])]
+    if not seeds:
+        return {}
+    seeds.sort(key=lambda i: (evidence[i].exact, len(evidence[i].name),
+                              len(evidence[i].hits)), reverse=True)
+    rows = graph.query(_LINK_Q, params={
+        "ids": seeds[:12], "lim": 120,
+        "rels": ["calls", "calls_ts", "method", "defines", "contains", "implements", "inherits"],
+    }).result_set
+    links = {}
+    for rel, src, *row in rows:
+        nid = row[0]
+        if nid == src:
+            continue
+        if nid not in evidence:
+            if nid in by_id or not allowed(row):
+                continue
+            e = query.analyze(row)
+            if not e.hits:  # соседство само по себе не повод включать узел в выдачу
+                continue
+            by_id[nid] = row
+            evidence[nid] = e
+        links.setdefault(nid, {})[src] = f"{rel} ↔ {by_id[src][1]}"
+    return links
 
 
 # Пороги косинусной ДИСТАНЦИИ (FalkorDB отдаёт distance = 1 - cos, меньше — ближе) для
@@ -82,6 +128,31 @@ def match_quality(dist, bg=None) -> str:
     return "weak" if dist < NONE_DIST else "none"
 
 
+def result_quality(res) -> str:
+    """Вердикт по показанному лидеру; совместимость с сохранёнными результатами до гибрида."""
+    return res.get("quality") or match_quality(res["best_dist"], res.get("bg_dist"))
+
+
+def _quality(order, evidence, query, vdist, bg):
+    if not order:
+        return "none"
+    top = order[0]
+    dist = vdist.get(top)
+    quality = match_quality(dist, bg)
+    if not query:
+        return quality
+    if not evidence:
+        return "weak" if quality == "strong" else quality
+    e = evidence[top]
+    if e.exact:
+        return "strong"
+    if quality == "strong" and not query.supports(e, dist, bg):
+        return "weak"
+    if quality == "none" and (e.name or len(e.body) >= 2 or (e.body and len(query.concepts) == 1)):
+        return "weak"
+    return quality
+
+
 def background(dists) -> float | None:
     """Фон выдачи: медиана дистанций ближайших BG_POOL кандидатов (None — мало данных)."""
     ds = sorted(d for d in dists if d is not None)[:BG_POOL]
@@ -97,7 +168,7 @@ def search(graph, qvec, question, **kw):
 
 
 def search_ex(graph, qvec, question, k=8, cand=60, test_penalty=0.5,
-              drop_generic=True, reranker=None, hybrid=False, rrf_c=60, lex_weight=0.4,
+              drop_generic=True, reranker=None, hybrid=True, rrf_c=60, lex_weight=0.4,
               kind="all", dedupe=True, hide_fragments=True, collapse=True, _vcand=None) -> dict:
     """Поиск с фильтром по виду узлов, дедупом и скрытием reference-фрагментов.
 
@@ -108,7 +179,8 @@ def search_ex(graph, qvec, question, k=8, cand=60, test_penalty=0.5,
     collapse: файл-узел уступает место самому конкретному узлу того же файла (класс/метод), а из
     пары интерфейс↔реализация (тип или одноимённый член) остаётся реализация — contracts[id] =
     (label, sf) свёрнутого контракта.
-    → {"rows", "filtered_out", "candidates", "best_dist", "bg_dist", "contracts"}"""
+    quality — вердикт для ПЕРВОЙ строки. scores[id] — итоговый ранг (больше лучше,
+    не вероятность); reasons[id] — признаки ранжирования. hybrid=False — чистый вектор."""
     # при фильтре/дедупе берём больше кандидатов — иначе они «съедят» top-k
     if _vcand:
         vcand = _vcand
@@ -119,9 +191,10 @@ def search_ex(graph, qvec, question, k=8, cand=60, test_penalty=0.5,
     else:
         vcand = cand
     vec_rows = graph.query(_VEC_Q, params={"cand": vcand, "q": qvec}).result_set
-    lex_rows = _lexical(graph, question, vcand) if hybrid else []
+    query = ranking.Query(question) if hybrid else None
+    lex_rows = _lexical(graph, query, vcand) if query else []
     empty = {"rows": [], "filtered_out": 0, "candidates": 0, "best_dist": None, "bg_dist": None,
-             "contracts": {}, "copies": {}}
+             "contracts": {}, "copies": {}, "quality": "none", "scores": {}, "reasons": {}}
     if not vec_rows and not lex_rows:
         return empty
 
@@ -132,35 +205,45 @@ def search_ex(graph, qvec, question, k=8, cand=60, test_penalty=0.5,
     for r in lex_rows:
         by_id.setdefault(r[0], r)
 
-    ids = [nid for nid in by_id
-           if not (drop_generic and common.is_generic(by_id[nid][1]))
-           and common.kind_matches(by_id[nid][3], by_id[nid][2], kind)]
+    def allowed(row):
+        return (not (drop_generic and common.is_generic(row[1]))
+                and common.kind_matches(row[3], row[2], kind))
+
+    ids = [nid for nid, row in by_id.items() if allowed(row)]
     widen = kind != "all" and not _vcand and len(vec_rows) >= vcand
     if not ids and not widen:
         return {**empty, "filtered_out": len(by_id), "candidates": len(by_id)}
-    idset = set(ids)
+    evidence, links = {}, {}
+    if query and query.lexical:
+        evidence = {nid: query.analyze(by_id[nid]) for nid in ids}
+        links = _neighborhood(graph, query, by_id, evidence, allowed)
+        ids = list(evidence)
 
-    # Взвешенный Reciprocal Rank Fusion: вектор — основной (1.0), лексика — вспом. (lex_weight).
-    rrf = {}
-    for ranking, w in (([r[0] for r in vec_rows if r[0] in idset], 1.0),
-                       ([r[0] for r in lex_rows if r[0] in idset], lex_weight)):
-        for i, nid in enumerate(ranking):
-            rrf[nid] = rrf.get(nid, 0.0) + w / (rrf_c + i)
-
-    def demote(nid, s):
-        return s * (1 - test_penalty) if common.is_test_path(by_id[nid][3]) else s
-
-    order = sorted(idset, key=lambda nid: demote(nid, rrf.get(nid, 0.0)), reverse=True)
+    # Взвешенный RRF, нормированный на вклад лидера вектора. Одна запись на
+    # индекс: найденное и по label, и по text имя не получает две порции баллов.
+    scores = dict.fromkeys(ids, 0.0)
+    reasons = {nid: [] for nid in ids}
+    for pool, weight, source in ((vec_rows, 1., "вектор"), (lex_rows, lex_weight, "full-text")):
+        ranked = dict.fromkeys(r[0] for r in pool if r[0] in scores)
+        for i, nid in enumerate(ranked):
+            scores[nid] += weight * rrf_c / (rrf_c + i)
+            reasons[nid].append(f"{source} №{i + 1}")
+    if evidence:
+        query.rerank(evidence, scores, reasons, links)
+    for nid in ids:
+        if common.is_test_path(by_id[nid][3]):
+            scores[nid] *= 1 - test_penalty
+    order = sorted(ids, key=scores.get, reverse=True)
 
     if hide_fragments or dedupe:
-        order = _prune(graph, order, by_id, max(k * 4, BG_POOL), dedupe, hide_fragments)
+        order = _prune(graph, order, by_id, max(k * 4, BG_POOL), dedupe, hide_fragments, scores)
     # фон — по очищенному списку: дубли одной строки и фрагменты тянули бы медиану к топу
     bg = background(vdist.get(nid) for nid in order)
     contracts: dict = {}
     copies: dict = {}
     if collapse:
-        order = _collapse_files(order, by_id)
-        order, contracts = _collapse_contracts(graph, order[:k * 3], by_id)
+        order = _collapse_files(order, by_id, scores)
+        order, contracts = _collapse_contracts(graph, order[:k * 3], by_id, scores, evidence)
         order, copies = _collapse_copies(order, by_id)
 
     if len(order) < k and widen:
@@ -171,21 +254,26 @@ def search_ex(graph, qvec, question, k=8, cand=60, test_penalty=0.5,
                          hide_fragments=hide_fragments, collapse=collapse, _vcand=vcand * 4)
     if reranker is not None and order:
         pool = order[:max(k * 4, 30)]
-        scores = list(reranker.rerank(question, [(by_id[nid][6] or by_id[nid][1]) for nid in pool]))
-        lo, hi = min(scores), max(scores)
-        rng = (hi - lo) or 1.0
-        order = [nid for nid, _ in sorted(
-            zip(pool, scores),
-            key=lambda ps: -((ps[1] - lo) / rng
-                             - (test_penalty if common.is_test_path(by_id[ps[0]][3]) else 0.0)))]
+        docs = [ranking.body_text(r[1], r[3], r[6]) or r[1] for r in map(by_id.get, pool)]
+        cross = list(map(float, reranker.rerank(question, docs)))
+        lo, hi = min(cross), max(cross)
+        if hi > lo:
+            for nid, score in zip(pool, cross):
+                penalty = test_penalty if common.is_test_path(by_id[nid][3]) else 0.
+                scores[nid] += 2 * ((score - lo) / (hi - lo) - penalty)
+                reasons[nid].append("кросс-энкодер")
+            order = sorted(pool, key=scores.get, reverse=True)
 
-    rows = [tuple(by_id[nid][:7]) + (vdist.get(nid),) for nid in order[:k]]
-    dists = [d for d in (vdist.get(nid) for nid in order) if d is not None]
-    return {"rows": rows, "filtered_out": len(by_id) - len(idset), "candidates": len(by_id),
-            "best_dist": min(dists) if dists else None,
-            "bg_dist": bg,
-            "contracts": {nid: c for nid, c in contracts.items() if nid in set(order[:k])},
-            "copies": {nid: c for nid, c in copies.items() if nid in set(order[:k])}}
+    shown = order[:k]
+    rows = [tuple(by_id[nid][:7]) + (vdist.get(nid),) for nid in shown]
+    dists = [vdist[nid] for nid in order if nid in vdist]
+    return {"rows": rows, "filtered_out": len(by_id) - len(ids), "candidates": len(by_id),
+            "best_dist": min(dists) if dists else None, "bg_dist": bg,
+            "quality": _quality(shown, evidence, query, vdist, bg),
+            "scores": {nid: scores[nid] for nid in shown},
+            "reasons": {nid: reasons[nid] for nid in shown},
+            "contracts": {nid: contracts[nid] for nid in shown if nid in contracts},
+            "copies": {nid: copies[nid] for nid in shown if nid in copies}}
 
 
 def _is_file_node(r) -> bool:
@@ -193,20 +281,23 @@ def _is_file_node(r) -> bool:
     return bool(sf) and r[1] == sf.rsplit("/", 1)[-1]
 
 
-def _collapse_files(order, by_id):
+def _collapse_files(order, by_id, scores):
     """Файл-узел (label = имя файла) и узел из того же файла — один результат: на место файла
     встаёт первый (самый релевантный) конкретный узел этого файла. Файл без пары — остаётся."""
-    out, used = [], set()
+    out, used, represented = [], set(), set()
     for i, nid in enumerate(order):
         if nid in used:
             continue
         r = by_id[nid]
         if _is_file_node(r):
+            if r[3] in represented:
+                continue
             twin = next((x for x in order[i + 1:] if x not in used
                          and by_id[x][3] == r[3] and not _is_file_node(by_id[x])), None)
             if twin:
-                used.add(twin)
+                scores[twin] = scores[nid]
                 nid = twin
+        represented.add(r[3])
         used.add(nid)
         out.append(nid)
     return out
@@ -219,7 +310,7 @@ def _collapse_copies(order, by_id):
                                   for nid in order])
 
 
-def _collapse_contracts(graph, order, by_id):
+def _collapse_contracts(graph, order, by_id, scores, evidence):
     """Интерфейс/база и реализация в одной выдаче — один результат: остаётся реализация (код,
     который делает работу) на месте лучшего из двух; контракт — пометкой. Типы — по рёбрам
     implements/inherits или конвенции IFoo↔Foo, члены — одноимённые с родственными владельцами."""
@@ -248,15 +339,18 @@ def _collapse_contracts(graph, order, by_id):
         for b in typ:
             if a == b or a in drop or b in drop or not same_member(a, b):
                 continue
+            if evidence and evidence[b].exact and not evidence[a].exact:
+                continue  # явно запрошенный интерфейс не подменяем реализацией
             if contract_of(a, b):
                 drop.add(b)
                 notes[a] = (by_id[b][1], by_id[b][3])
                 pos[a] = min(pos[a], pos[b])
+                scores[a] = max(scores[a], scores[b])
     kept = sorted((nid for nid in order if nid not in drop), key=lambda n: pos[n])
     return kept, notes
 
 
-def _prune(graph, order, by_id, need, dedupe, hide_fragments):
+def _prune(graph, order, by_id, need, dedupe, hide_fragments, scores):
     """Оставить по одному узлу на sf:loc и выкинуть reference-фрагменты/стабы (символ упомянут
     в чужом файле, но определён не тут) — их цитата ведёт не туда. Набирает до need узлов."""
     from . import nav
@@ -274,6 +368,7 @@ def _prune(graph, order, by_id, need, dedupe, hide_fragments):
             if dedupe and r[3] and r[4] and key in seen:
                 i = seen[key]          # на одной строке файл-узел уступает конкретному узлу
                 if _is_file_node(by_id[out[i]]) and not _is_file_node(r):
+                    scores[nid] = scores[out[i]]
                     out[i] = nid
                 continue
             seen[key] = len(out)
