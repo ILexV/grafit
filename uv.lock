@@ -480,7 +480,7 @@ requires-dist = [
     { name = "fastapi", marker = "extra == 'native'", specifier = ">=0.110" },
     { name = "fastembed", specifier = "==0.8.0" },
     { name = "httpx", marker = "extra == 'test'", specifier = ">=0.27,<1" },
-    { name = "mcp", specifier = ">=1.0" },
+    { name = "mcp", specifier = ">=1.0,<2" },
     { name = "numpy", specifier = ">=1.21" },
     { name = "psutil", specifier = ">=5.9" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=7" },
