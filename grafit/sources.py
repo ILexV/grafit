@@ -13,7 +13,7 @@ from pathlib import Path
 from . import common
 
 # Сменить при изменении схемы графа/обогащения, даже если сам graph.json прежний.
-INDEX_VERSION = 2
+INDEX_VERSION = 3
 
 
 def manifest_path(name: str) -> Path:

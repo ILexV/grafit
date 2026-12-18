@@ -33,6 +33,14 @@ def _evaluate(graph, embed_fn, gold, opts):
     return rec5 / n, rec10 / n, mrr / n, misses
 
 
+def rank_metrics(ranks):
+    """Ранги от единицы; отсутствие ожидаемого определения тоже входит в знаменатель."""
+    n = len(ranks)
+    return {"queries": n,
+            "recall@5": sum(r is not None and r <= 5 for r in ranks) / n if n else None,
+            "mrr@10": sum(1 / r for r in ranks if r and r <= 10) / n if n else None}
+
+
 def quality_report(graph, embed_fn, gold):
     """Эталон по полным путям. Пропавшие узлы не превращаются в успешные проверки."""
     misses, ranks = [], []
@@ -45,9 +53,7 @@ def quality_report(graph, embed_fn, gold):
         if rank is None or rank > 5:
             misses.append({"question": q, "rank": rank})
         ranks.append(rank)
-    metrics = {"queries": len(ranks),
-               "recall@5": sum(r is not None and r <= 5 for r in ranks) / len(ranks) if ranks else None,
-               "mrr@10": sum(1 / r for r in ranks if r) / len(ranks) if ranks else None}
+    metrics = rank_metrics(ranks)
     for key in ("calls", "tests", "non_duplicates"):
         found = checked = 0
         cases = gold.get(key, [])

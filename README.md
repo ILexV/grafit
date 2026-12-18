@@ -12,7 +12,7 @@ MCP-клиенте.
 - Семантический поиск по коду (мультиязычный: русский запрос → англоязычный код).
 - Эмбеддинг = имя символа + **сниппет исходника** → находит по смыслу, а не по имени.
 - Граф-обход: от найденного узла к связанным (тест → реализация, вызовы, импорты).
-- Инкрементальная переиндексация (кэш эмбеддингов: считаются только изменённые узлы).
+- При небольших изменениях обновляются сами узлы и рёбра FalkorDB, а не весь граф.
 - Гибридный поиск, фильтр служебного кода, объяснение ранжирования и опциональный кросс-энкодер.
 - **Общий сервис эмбеддингов** (`grafit-embed`): модель грузится в RAM один раз и отвечает
   всем агентам/процессам по HTTP — нет N×копий модели в памяти.
@@ -61,6 +61,70 @@ grafit list                          # графы проектов в инста
 - Сменить модель: `grafit up --rebuild-embed --embed-model <name>` (затем перезалить
   проекты тем же `--model`, чтобы индекс совпал). Пропустить сервис: `grafit up --no-embed`.
 
+### Агенту установки: эмбеддинги на видеокарте NVIDIA
+На новой машине **сначала проверь оборудование**. Вариант ниже — Linux x86-64,
+Docker и NVIDIA с поддержкой CUDA 12.6. В виртуальной машине нужен проброс GPU.
+Без совместимой карты (включая AMD и Apple Silicon) оставь штатный `grafit up` на CPU.
+GPU ускоряет расчёт эмбеддингов, не Graphify, Roslyn или FalkorDB.
+
+1. Установи драйвер и [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html),
+   настрой runtime Docker. Проверь **обе** команды до установки Grafit:
+
+   ```bash
+   nvidia-smi
+   docker run --rm --gpus all nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04 nvidia-smi
+   ```
+
+2. Установи CLI как обычно. Меняется только контейнер сервиса: CUDA 12 + cuDNN 9,
+   `fastembed-gpu` **вместо** `fastembed`, GPU-версия ONNX Runtime и `--gpus all`.
+   Не смешивай CPU- и GPU-пакеты в одном окружении. Сверь версию `fastembed-gpu`
+   с `PINNED_FASTEMBED` в `grafit/cli.py` и [матрицей ONNX Runtime](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements).
+   Одна правка `Dockerfile.embed` не поможет: `grafit up --rebuild-embed` генерирует
+   CPU-образ из `_DOCKERFILE_EMBED` в `grafit/cli.py`. Вместо правки исходников
+   выполни из корня репозитория той же версии, что и CLI:
+
+   ```bash
+   grafit up --no-embed
+   docker build -t grafit-embed:cuda -f - grafit <<'DOCKERFILE'
+   FROM nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04
+   RUN apt-get update && apt-get install -y --no-install-recommends python3-venv ca-certificates \
+       && rm -rf /var/lib/apt/lists/* && python3 -m venv /opt/venv
+   ENV PATH="/opt/venv/bin:$PATH" FASTEMBED_CACHE_PATH=/models
+   RUN pip install --no-cache-dir fastembed-gpu==0.8.0 onnxruntime-gpu==1.22.0 fastapi uvicorn
+   WORKDIR /app
+   COPY embed_server.py server.py
+   CMD ["python","-c","import server,uvicorn; server._load(); p=server._model.model.model.get_providers(); print('ONNX providers:',p,flush=True); p[0]=='CUDAExecutionProvider' or exit('CUDA unavailable'); uvicorn.run(server.__getattr__('app'),host='0.0.0.0',port=8080)"]
+   DOCKERFILE
+   docker run -d --name grafit-embed-gpu --gpus all --restart unless-stopped \
+     -p 127.0.0.1:6401:8080 -v grafit-embed-gpu-cache:/models \
+     -e GRAFIT_EMBED_MODEL=intfloat/multilingual-e5-large grafit-embed:cuda
+   export GRAFIT_EMBED_URL=http://127.0.0.1:6401
+   ```
+
+   На первом старте модель скачивается в том. Порт 6401 должен быть свободен:
+   `--no-embed` не останавливает ранее запущенный CPU-сервис. Задай `GRAFIT_EMBED_URL`
+   также в окружении каждого MCP-клиента (или `embed_url` в `~/.grafit/config.json`,
+   сохранив остальные поля). Оставь ту же модель, что и при индексации.
+
+3. Дождись запуска и проверь расчёт **до** массовой индексации:
+
+   ```bash
+   docker logs --tail 30 grafit-embed-gpu
+   curl -fsS "$GRAFIT_EMBED_URL/health"
+   curl -fsS -H 'Content-Type: application/json' -d '{"texts":["query: проверка CUDA"]}' \
+     "$GRAFIT_EMBED_URL/embed" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["embeddings"][0]))'
+   nvidia-smi
+   ```
+
+   В логе первым должен быть `CUDAExecutionProvider` **у сессии модели**, в `/health` —
+   `ok`, `intfloat/multilingual-e5-large`, `fastembed` 0.8.0, размерность 1024; запрос
+   должен вернуть длину 1024. Проверь память и загрузку GPU во время `grafit load`.
+   Один ответ `/health` не доказывает работу CUDA: клиент при ошибке может перейти на CPU.
+   Если провайдер не поднялся, проверь драйвер, доступ контейнера к GPU, cuDNN и VRAM.
+   Для возврата на CPU останови `grafit-embed-gpu` и выполни `grafit up`. Для последующих
+   запусков GPU используй `grafit up --no-embed` и `docker start grafit-embed-gpu`;
+   `grafit down` сторонний контейнер не останавливает.
+
 ### Фиксация версии (детерминизм векторов)
 Вектора зависят не от имени модели, а от **версии fastembed** (пример: e5-large сменил
 CLS→mean pooling между версиями). Поэтому fastembed **запинен точно** (`==0.8.0`) в трёх
@@ -84,8 +148,12 @@ CLS→mean pooling между версиями). Поэтому fastembed **за
 `graphify-out/graph.json`: новые связи и встроенные языки требуют переиндексации.
 
 - **`grafit_context(question, token_budget=4000)`** — JSON с реализациями, соседями,
-  тестами, оценкой риска и контрактами файлов. Лимит консервативный: столько же байт UTF-8
-  без транспортной обёртки; `truncated` означает, что часть сведений не поместилась.
+  тестами, оценкой риска и контрактами файлов. `detail="outline"` — карта без кода,
+  `evidence` — связи и тесты, `full` — с кодом. Передавайте `ref` уже полученных
+  элементов в `seen`: неизменённые данные того же уровня не вернутся второй раз.
+  `GRAFIT_TOKENIZER` — путь к локальному Hugging Face `tokenizer.json` модели клиента.
+  С ним лимит измеряется в токенах, без него — в байтах UTF-8 (`budget_unit`).
+  Бюджет относится к JSON без транспортной обёртки; `truncated` — неполный ответ.
 - **`grafit_explain`, `grafit_impact`, `grafit_tests`, `grafit_trace`, `grafit_find_path`**
   принимают имя, `путь:символ`, `путь:строка:символ` или `@id:…` из поиска. Для одноимённых
   символов используйте точный селектор. `tests` различает прямые, косвенные и предполагаемые
@@ -96,7 +164,8 @@ CLS→mean pooling между версиями). Поэтому fastembed **за
   повторяющиеся зависимости реализаций, связи каталогов, кандидаты на удаление.
   Отсутствие входящих рёбер не исключает динамических вызовов.
 - **`grafit_contracts(query, projects=[\"client\", \"service\"])`** — сопоставление HTTP, событий
-  WebSocket и DTO в локальных исходниках. Это гипотезы, не трассировка исполнения.
+  WebSocket, RabbitMQ, Kafka, MassTransit и DTO в локальных исходниках. Это гипотезы,
+  не трассировка исполнения. Разбор контрактов повторно использует неизменённые файлы.
   `projects` вместо `project` поддерживают также поиск, `find_existing` и `context` (до 8 графов).
 - **`grafit_batch(calls=[{\"tool\":\"tests\",\"arguments\":{\"symbol\":\"Foo\"}}])`** —
   до 10 включённых запросов чтения по порядку, отдельная ошибка на каждый.
@@ -131,15 +200,91 @@ CLS→mean pooling между версиями). Поэтому fastembed **за
 по старому номеру строки имени нет — «строка сместилась» и где символ сейчас, а не чужой код.
 Связи помечены: `─` структурная (из AST), `⋯ … (inferred)` — выводная (по смыслу).
 
-Переменные MCP-сервера: `GRAFIT_TOOLS=all|core|search,impact,…` (`core` скрывает редкие),
+`GRAFIT_TOOLS` — `all`, `core` (скрывает редкие), `planner`, `implementer`, `reviewer`,
+`tester`, `orchestrator` или список `search,impact,…`. Это фильтр инструментов, не песочница.
 `GRAFIT_USAGE_LOG=0` — выключить журнал `~/.grafit/usage.jsonl` (инструмент, проект, время,
-мс, число результатов, длина запроса — без текста запроса), `GRAFIT_STRONG_DIST` /
+мс, число результатов, длина и отпечаток запроса, отпечаток агента — без текста запроса).
+`grafit_usage` показывает агрегаты, включая пустые ответы и возможные переформулировки
+одним агентом в одном процессе. Для учёта задайте разный `GRAFIT_AGENT_ID` каждому клиенту.
+`GRAFIT_STRONG_DIST` /
 `GRAFIT_NONE_DIST` — пороги дистанции (0.175 / 0.20 для multilingual-e5-large).
 При старте `grafit mcp` в фоне запускается `grafit refresh` своего проекта (только уже
 залитого; не чаще раза в 10 мин на проект; старт и ответы не ждут) — `GRAFIT_MCP_REFRESH=0`
 отключает. Отдельный systemd-таймер не нужен: хук + refresh при старте MCP покрывают и
 пропущенные хуком коммиты; для проектов, где MCP давно не открывали, —
 `grafit refresh --all-stale`.
+
+### Планирование, ревью и тесты
+Через CLI доступны те же операции чтения: `grafit analyze <имя без grafit_> --json '<объект>'`
+или `--json -` для stdin. Примеры:
+
+```bash
+grafit analyze change_plan --json '{"question":"добавить фильтрацию заказов"}'
+grafit analyze breaking_changes --json '{"projects":["api","web"],"base":"HEAD"}'
+grafit analyze data_flow --json '{"source":"src/orders.ts:loadOrders","projects":["web","api"]}'
+grafit analyze review_diff --json '{"mode":"branch","base":"main","head":"HEAD","scope":"scope.txt","spec":"spec.md"}'
+grafit analyze test_selection --json '{"base":"HEAD","lcov":"coverage/lcov.info"}'
+```
+
+- `grafit_change_plan` — места правок, риски и проверки; `grafit_explain_feature` — ещё код
+  и поток вызовов. `grafit_conventions(question)` выдаёт примеры, повторяющиеся зависимости и
+  отклонения. `grafit_related_changes(files)` ищет частые сопутствующие правки за пределами списка.
+- `grafit_breaking_changes` сравнивает первый проект с `base`, остальные берёт с диска.
+  `base=""` отключает Git. Проверяются маршруты, поля, типы, nullable, обязательность и enum.
+  Порядок развёртывания, циклы и список потребителей — повод проверить совместимость вручную.
+- `grafit_data_flow` начинает обход в первом проекте, `reverse=true` идёт к источникам.
+  Переходы по контрактам привязаны к файлу и строке; это не доказательство передачи значения.
+- `grafit_review_diff`: `worktree` (по умолчанию), `staged`, `commit` (первый родитель → `base`),
+  `range` (`base` → `head`), `branch` (от общего предка). Следуйте `next_offset` до `null`,
+  проверяйте `truncated`: статическое сравнение зависимостей ограничено 512 файлами.
+  Выдаёт перемещения, новые циклы, изменения сигнатур и неизменённых клиентов. `scope` —
+  относительный путь к маскам (одна на строку, `!` запрещает); `spec` — к Markdown с AC и
+  чекбоксами. Свидетельства из diff не означают, что критерий принят.
+- `grafit_test_selection` работает по diff или списку `symbols`. Подбирает набор тестов по силе
+  связей, для больших наборов — приближённо. Отсутствие прямой связи не доказывает пробел:
+  для проверки изменённых строк и веток передайте свежий LCOV от того же состояния проекта.
+
+### Внешние оркестраторы
+Grafit не требует AgentSpace. Передавайте снимок задач в `grafit_orchestrate` или
+`grafit orchestrate < tasks.json`. Состояние задач и запуск агентов остаются у клиента.
+По умолчанию используются проекты из `grafit load`. Для отдельных локальных репозиториев
+можно задать свой доверенный `projects.json` (пути относительно файла):
+
+```json
+{"projects":[{"id":"web","path":"./client"},{"id":"api","path":"./service"}]}
+```
+
+`tasks.json` — те же аргументы, что у MCP:
+
+```json
+{
+  "projects":["web","api"],
+  "tasks":[
+    {"task":"route","agent":"backend","project":"api","files":["src/orders.ts"],"change":"signature"},
+    {"task":"screen","agent":"frontend","project":"web","symbols":["src/cart.ts:loadOrders"],"depends_on":["route"]}
+  ],
+  "architecture":{"api":{"src":"OrdersApi"},"web":{"src/cart.ts":"CartScreen"}}
+}
+```
+
+```bash
+grafit orchestrate --workspace projects.json --offline < tasks.json
+GRAFIT_WORKSPACE=/path/to/projects.json GRAFIT_TOOLS=orchestrator grafit mcp
+```
+
+До 8 проектов, 32 задач и 128 целей. `change`: `edit`, `read`, `signature`, `add`, `rename`
+или `delete`. `offline=true` не подключается к БД: доступны совпадения по файлам и
+заявленным символам, контракты и сравнение реализаций, но не обход графа.
+Для обхода нужны графы с совпадающими именами и путями. Файл проектов задаёт оператор,
+а не аргумент MCP. `GRAFIT_WORKSPACE` применяется к оркестрации, контрактам, проверке
+совместимости и межпроектному потоку; обычный поиск использует реестр Grafit.
+
+`shared` и `conflicts` показывают пересечения и риск конфликтов, `dependencies` —
+зависимости задач, `impact` — карту влияния до запуска, `duplicates` — похожие реализации,
+`indexes` — состояние графов, `agents` и `usage` — статистику (идентификатор `agent` должен
+совпасть с `GRAFIT_AGENT_ID`). `architecture` сопоставляет самый длинный префикс пути
+с ID модуля существующей схемы. `overlay.nodes` и `overlay.edges` — данные для её подсветки,
+`overlay.mermaid` — отдельная схема. Проверяйте `truncated` перед выводом об отсутствии рисков.
 
 ### Навигация по графу (без эмбеддингов)
 Направленный обход типизированных рёбер — для работы перед изменением:
@@ -194,6 +339,37 @@ references/imports вместо «не найдено».
 Реестр `~/.grafit/projects.json` ловит коллизии имён. Модель эмбеддингов общая
 (`~/.grafit/config.json`), кэш — `~/.grafit/cache/`. Состояние переопределяется
 переменной `GRAFIT_HOME`.
+
+## Анализ исходников и обновление
+- При наличии .NET SDK 8+ Roslyn разрешает вызовы C#, связи DI, MediatR, EF, сущностей и
+  миграций. Сборка анализируемого проекта, его генераторы и NuGet не запускаются.
+  Внешние типы могут не разрешиться; `*_inferred` — гипотезы. Без SDK остаётся базовый граф.
+- React/Zustand: хуки, селекторы, чтение и запись полей верхнего уровня, возможная перерисовка.
+  SQL: таблицы и колонки в SELECT, JOIN, INSERT, UPDATE и DELETE, в том числе во встроенном SQL.
+  Динамические имена, сложные вложенные запросы и неоднозначные колонки могут быть пропущены.
+- Первый `grafit load --force` обновляет схему. Затем при загрузке сравниваются отпечатки;
+  малая дельта применяется транзакцией. Большая дельта, смена модели, несовпадение ревизий,
+  `--force` или `--no-cache` требуют полной замены графа.
+- `grafit up --rebuild-embed` активирует приоритет поиска между пакетами индексации
+  (пересоздаёт контейнер сервиса). Кэш векторов запросов и поиска разделяется процессами
+  одного пользователя: `~/.grafit/query-cache`, AES-GCM, до 64 МиБ, 15 минут. Ключ хранится
+  рядом; это не защита от доступа к аккаунту. `GRAFIT_QUERY_CACHE=0` отключает кэш.
+  Явные оценки `grafit_feedback` влияют на гибридную выдачу для того же запроса и проекта.
+
+## Проверка качества поиска
+Встроены 200 поисковых задач по исходникам Grafit, date-fns, Json.NET и PostgreSQL,
+по 50 на язык. Версии, ссылки и лицензии в `grafit/data/quality.json`. Сравниваются
+косинус и повторное ранжирование на фиксированном пуле, не весь живой граф и HNSW.
+
+```bash
+grafit quality --check
+grafit quality --model intfloat/multilingual-e5-large --model BAAI/bge-small-en-v1.5 --save baseline.json
+grafit quality --model intfloat/multilingual-e5-large --baseline baseline.json --max-drop 0.02
+```
+
+`--check` проверяет корпус без моделей. Для короткого прогона — `--language SQL --limit 5`.
+Используйте одинаковую выборку для сравнения. Для CI: код 1 — регрессия, 2 — ошибка.
+Первая загрузка новой модели может потребовать сети.
 
 ## Ранжирование (конвейер `search.py`)
 По умолчанию поиск объединяет вектор и лексику, расширяет русские термины, учитывает

@@ -5,7 +5,7 @@
 """
 from __future__ import annotations
 import os
-from . import common, ranking
+from . import common, query_cache, ranking
 
 _RERANK_PREF = [
     "jinaai/jina-reranker-v2-base-multilingual",
@@ -31,8 +31,17 @@ def get_embedder(cfg, threads=4):
 
 
 def embed_query(model, cfg, question):
-    t = ("query: " + question) if cfg["is_e5"] else question
-    return next(iter(model.embed([t]))).tolist()
+    """Вектор зависит от модели и точного текста, но не от версии графа или оценок."""
+    def compute():
+        t = ("query: " + question) if cfg["is_e5"] else question
+        if isinstance(model, common.RemoteEmbedder):
+            return next(model.embed([t], priority="interactive")).tolist()
+        return next(iter(model.embed([t]))).tolist()
+
+    if not cfg.get("model"):
+        return compute()
+    key = (cfg, type(model).__name__, getattr(model, "url", None), question)
+    return query_cache.cached("vector", key, compute)
 
 
 def get_reranker(threads=4):
@@ -169,7 +178,8 @@ def search(graph, qvec, question, **kw):
 
 def search_ex(graph, qvec, question, k=8, cand=60, test_penalty=0.5,
               drop_generic=True, reranker=None, hybrid=True, rrf_c=60, lex_weight=0.4,
-              kind="all", dedupe=True, hide_fragments=True, collapse=True, _vcand=None) -> dict:
+              kind="all", dedupe=True, hide_fragments=True, collapse=True, _vcand=None, *,
+              project=None, freshness=None, config=None, endpoint=None) -> dict:
     """Поиск с фильтром по виду узлов, дедупом и скрытием reference-фрагментов.
 
     Фильтр kind отсёк всё → честно пустой rows (+ filtered_out — сколько кандидатов было
@@ -180,7 +190,30 @@ def search_ex(graph, qvec, question, k=8, cand=60, test_penalty=0.5,
     пары интерфейс↔реализация (тип или одноимённый член) остаётся реализация — contracts[id] =
     (label, sf) свёрнутого контракта.
     quality — вердикт для ПЕРВОЙ строки. scores[id] — итоговый ранг (больше лучше,
-    не вероятность); reasons[id] — признаки ранжирования. hybrid=False — чистый вектор."""
+    не вероятность); reasons[id] — признаки ранжирования. hybrid=False — чистый вектор.
+
+    project — имя графа для явных оценок feedback. Для общего кэша передать также
+    freshness из common.graph_freshness, config модели и endpoint=(host, port).
+    Без достоверного снимка или с произвольным реранкером результат не кэшируется."""
+    votes = query_cache.confirmed(project, question) if project and hybrid else {}
+
+    def compute():
+        return _search(graph, qvec, question, k, cand, test_penalty, drop_generic, reranker,
+                       hybrid, rrf_c, lex_weight, kind, dedupe, hide_fragments, collapse, _vcand, votes)
+
+    if (not project or not config or not endpoint or not freshness or reranker is not None
+            or freshness.get("state") == "unknown" or not freshness.get("change_sha")
+            or not freshness.get("graph") or k > 128):
+        return compute()
+    key = (project, endpoint, config, freshness["graph"], freshness["change_sha"],
+           (freshness.get("live") or {}).get("commit"), question, qvec, votes,
+           k, cand, test_penalty, drop_generic, hybrid, rrf_c, lex_weight, kind, dedupe,
+           hide_fragments, collapse, _vcand, STRONG_DIST, NONE_DIST, STRONG_GAP)
+    return query_cache.cached("search", key, compute)
+
+
+def _search(graph, qvec, question, k, cand, test_penalty, drop_generic, reranker,
+            hybrid, rrf_c, lex_weight, kind, dedupe, hide_fragments, collapse, _vcand, votes):
     # при фильтре/дедупе берём больше кандидатов — иначе они «съедят» top-k
     if _vcand:
         vcand = _vcand
@@ -231,6 +264,12 @@ def search_ex(graph, qvec, question, k=8, cand=60, test_penalty=0.5,
     if evidence:
         query.rerank(evidence, scores, reasons, links)
     for nid in ids:
+        if nid in votes:
+            # Одна оценка сдвигает близкие результаты, но не заменяет точное имя,
+            # не меняет дистанцию и не возвращает узел, отсечённый фильтром.
+            delta = .12 if votes[nid] else -.12
+            scores[nid] += delta
+            reasons[nid].append(f"явная оценка: {delta:+.2f}")
         if common.is_test_path(by_id[nid][3]):
             scores[nid] *= 1 - test_penalty
     order = sorted(ids, key=scores.get, reverse=True)
@@ -248,10 +287,8 @@ def search_ex(graph, qvec, question, k=8, cand=60, test_penalty=0.5,
 
     if len(order) < k and widen:
         # фильтр съел почти весь пул — один повторный проход с пулом вчетверо шире
-        return search_ex(graph, qvec, question, k=k, cand=cand, test_penalty=test_penalty,
-                         drop_generic=drop_generic, reranker=reranker, hybrid=hybrid, rrf_c=rrf_c,
-                         lex_weight=lex_weight, kind=kind, dedupe=dedupe,
-                         hide_fragments=hide_fragments, collapse=collapse, _vcand=vcand * 4)
+        return _search(graph, qvec, question, k, cand, test_penalty, drop_generic, reranker,
+                       hybrid, rrf_c, lex_weight, kind, dedupe, hide_fragments, collapse, vcand * 4, votes)
     if reranker is not None and order:
         pool = order[:max(k * 4, 30)]
         docs = [ranking.body_text(r[1], r[3], r[6]) or r[1] for r in map(by_id.get, pool)]

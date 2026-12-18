@@ -17,11 +17,20 @@ from typing import NamedTuple
 from . import common
 
 
+class _Field(NamedTuple):
+    name: str
+    type: str
+    nullable: bool
+    required: bool
+    values: frozenset[str] = frozenset()
+
+
 class _Site(NamedTuple):
     role: str
     name: str
     line: int
     method: str = ""
+    fields: tuple[_Field, ...] | None = None
 
 
 class _Location(NamedTuple):
@@ -113,12 +122,18 @@ def _calls(code, strings, line):
     groups = {m[1]: strings[m.start(2)] for m in _GROUP.finditer(code)}
     controllers = [(m.end(), strings[m.start(1)].replace("[controller]", m[2].removesuffix("Controller")))
                    for m in _CONTROLLER.finditer(code)]
+    for attr in re.finditer(rf"\[Http({_VERBS})(?:\(\s*\))?\s*\]", code, re.I):
+        prefix = next((p for start, p in reversed(controllers) if start <= attr.start()), "")
+        if prefix and (path := _path(prefix, bases)):
+            yield _Site("route", path, line(attr.start()), attr[1].upper())
     for m in _CALL.finditer(code):
         owner, fn = m["owner"] or "", m["fn"].lower()
         raw = strings.get(m.end() - 1, "")
         pos = line(m.start())
         if fn in {"on", "once", "subscribe", "subscribemessage", "addeventlistener",
                   "publish", "emit", "sendasync"}:
+            if fn in {"publish", "subscribe"} and re.search(r"kafka|consumer|producer|channel|rabbit", owner, re.I):
+                continue
             if fn == "addeventlistener" and not re.search(r"socket|ws", owner, re.I):
                 continue
             if _EVENT.fullmatch(raw):
@@ -164,6 +179,156 @@ def _calls(code, strings, line):
             yield _Site("route" if route else "call", path, pos, method.upper())
 
 
+# Только литералы в известных позициях API брокеров. Имена транспорта — часть
+# ключа, даже если два разных брокера используют одну и ту же строку.
+_BROKER = re.compile(
+    r"\b(?:(\w+)\s*\.\s*)?(BasicPublish(?:Async)?|basic_publish|BasicConsume(?:Async)?|basic_consume|"
+    r"sendToQueue|publish|consume|QueueBind(?:Async)?|queue_bind|bindQueue|Produce(?:Async)?|"
+    r"send|subscribe|KafkaListener|KafkaConsumer|RabbitListener|ReceiveEndpoint|TopicEndpoint|GetSendEndpoint)"
+    r"\b(?:\s*<[^;()]{1,120}>)?\s*\(\s*", re.I)
+_MT = re.compile(
+    r"\b(?:IConsumer\s*<\s*(?P<consumer>\w+)|(?:Publish|Send)\s*(?:<\s*(?P<generic>\w+)\s*>\s*\("
+    r"|\(\s*new\s+(?P<instance>\w+)\b))")
+_ARG = re.compile(r"\s*(?:\{\s*)?(?:(\w+)\s*[:=]\s*)?(?:\[\s*)?(\x01)")
+_MT_URI = re.compile(r"\b(?:new\s+Uri\s*\(\s*)?(\x01)")
+_DESTINATION = re.compile(r"[\w.-]{1,120}")
+
+
+def _brokers(code, strings, line):
+    bindings = []
+    queues = defaultdict(list)
+    for m in _BROKER.finditer(code):
+        owner, fn = (m[1] or "").lower(), m[2].lower().removesuffix("async")
+        is_kafka = fn in {"produce", "subscribe", "send", "kafkalistener", "kafkaconsumer"}
+        if fn in {"subscribe", "send", "publish", "consume"} and not re.search(
+                r"kafka|consumer|producer|channel|rabbit|amqp|^ch$", owner):
+            continue
+        if fn == "getsendendpoint":
+            uri = _MT_URI.match(code, m.end())
+            if uri and (value := strings[uri.start(1)]).startswith("queue:") and _DESTINATION.fullmatch(value[6:]):
+                yield _Site("masstransit", value[6:], line(m.start()), "queue")
+            continue
+        args = {}
+        for i, part in enumerate(re.finditer(r"[^,;)]+", code[m.end():m.end() + 1024])):
+            if i > 6:
+                break
+            end = part.end()
+            arg = _ARG.match(part[0])
+            if arg:
+                value = strings[m.end() + part.start() + arg.start(2)]
+                args[(arg[1] or str(i)).lower().replace("_", "")] = value
+            if code[m.end() + end:m.end() + end + 1] != ",":
+                break
+        first = args.get("0", "")
+        if fn in {"queuebind", "queue_bind", "bindqueue"}:
+            bindings.append((args.get("queue", first), args.get("exchange", args.get("1")),
+                             args.get("routingkey", args.get("2"))))
+            continue
+        if fn in {"basicpublish", "basic_publish", "publish"}:
+            exchange = args.get("exchange", first if "0" in args else None)
+            key = args.get("routingkey", args.get("1"))
+            if exchange is None or not key or (exchange and not _DESTINATION.fullmatch(exchange)):
+                continue
+            if _DESTINATION.fullmatch(key):
+                yield _Site("rabbitmq", f"{exchange}:{key}" if exchange else key, line(m.start()),
+                            "binding" if exchange else "queue")
+            continue
+        if is_kafka or fn == "topicendpoint":
+            topic = args.get("topic", args.get("topics", first))
+            if _DESTINATION.fullmatch(topic):
+                yield _Site("listen" if fn in {"subscribe", "kafkalistener", "kafkaconsumer", "topicendpoint"} else "kafka",
+                            topic, line(m.start()), "topic")
+        else:
+            queue = args.get("queue", args.get("queues", first))
+            if _DESTINATION.fullmatch(queue):
+                transport = "masstransit" if fn == "receiveendpoint" else "rabbitmq"
+                queues[queue].append(line(m.start()))
+                yield _Site("listen", queue, line(m.start()), transport)
+    for queue, exchange, key in bindings:
+        if exchange and key and _DESTINATION.fullmatch(exchange) and _DESTINATION.fullmatch(key):
+            for pos in queues.get(queue, ()):
+                yield _Site("listen", f"{exchange}:{key}", pos, "binding")
+    for m in _MT.finditer(code):
+        yield _Site("listen" if m["consumer"] else "masstransit",
+                    m["consumer"] or m["generic"] or m["instance"], line(m.start()), "message")
+
+
+_TS_MEMBER = re.compile(r"(?:readonly\s+)?(\w+)\s*(\?)?\s*:\s*(.+)")
+_CS_MEMBER = re.compile(r"(?:(?:public|init|virtual|override)\s+)*(required\s+)?"
+                        r"([\w.?\[\]<>]+)\s+(\w+)(\s*=\s*[^,;]+)?")
+_TYPE_NAME = re.compile(r"[\w.]+(?:<[\w.?\[\]<>]+>)?(?:\[\])?")
+_VALUE = re.compile(r"[\w.-]{1,64}")
+
+
+def _field(name, raw, required, values=()):
+    # Значения перечислений нужны для сравнения, в ответ не попадают.
+    literals = frozenset(values)
+    parts = [s.strip() for s in raw.split("|")]
+    nullable = "null" in parts or "None" in parts or raw.endswith("?")
+    parts = [s for s in parts if s not in {"undefined", "null", "None"}]
+    if not literals and len(parts) != 1:
+        return None
+    kind = "enum" if literals else parts[0].removesuffix("?")
+    if not _TYPE_NAME.fullmatch(kind) or len(kind) > 128 or len(name) > 128:
+        return None
+    return _Field(name, kind, nullable, required, literals)
+
+
+def _schema(rel, m, code, strings, pairs):
+    """Читаем лишь однозначные объявления. Неполный разбор ≠ пустая модель."""
+    start = m.end()
+    header = re.compile(r"\s*(?:=\s*)?([({])").match(code, start)
+    if not header or (end := pairs.get(header.end() - 1)) is None or end - start > 32768:
+        return None
+    body = code[header.end():end]
+    if re.match(r"enum\b", m[0]):
+        values = set()
+        for i, member in enumerate(re.finditer(r"[^,]+", body)):
+            if not member[0].strip():
+                continue
+            token = re.fullmatch(r"\s*(\w+)\s*(?:=\s*(\x01|-?\d+)\s*)?", member[0])
+            if not token:
+                return None
+            val = token[2] or str(i)
+            if val == "\x01":
+                val = strings[header.end() + member.start() + token.start(2)]
+                if not _VALUE.fullmatch(val):
+                    return None
+            values.add(token[1] + "=" + val)
+        return (_Field("", "enum", False, True, frozenset(values)),)
+    cs = rel.endswith(".cs")
+    if not cs and not rel.endswith((".ts", ".tsx", ".mts", ".cts")):
+        return None
+    positional = header[1] == "("
+    if cs and not positional:
+        body = re.sub(r"\{\s*get\s*;\s*(?:(?:set|init)\s*;\s*)?\}(?:\s*=\s*[^;]*;)?", ";", body)
+    fields = []
+    separator = r"[^,;]+" if cs else r"[^,;\n]+"
+    for item in re.finditer(separator, body):
+        raw = item[0].strip()
+        if not raw:
+            continue
+        if cs:
+            match = _CS_MEMBER.fullmatch(raw)
+            if not match:
+                return None
+            required = bool(match[1]) or (positional and not match[4])
+            field = _field(match[3], match[2], required)
+        else:
+            match = _TS_MEMBER.fullmatch(raw)
+            if not match:
+                return None
+            literals = [strings[header.end() + item.start() + q.start()] for q in re.finditer("\x01", item[0])]
+            if literals and (not all(_VALUE.fullmatch(v) for v in literals)
+                             or not re.fullmatch(r"(?:\x01|null|undefined|[|\s])+", match[3])):
+                return None
+            field = _field(match[1], match[3], not match[2] and "undefined" not in match[3], literals)
+        if field is None:
+            return None
+        fields.append(field)
+    return tuple(fields) if len({f.name.casefold() for f in fields}) == len(fields) else None
+
+
 def _extract(rel: str, text: str) -> tuple[_Site, ...]:
     strings = {}
 
@@ -180,6 +345,7 @@ def _extract(rel: str, text: str) -> tuple[_Site, ...]:
         return bisect_right(breaks, pos) + 1
 
     sites = list(_calls(code, strings, line))
+    sites.extend(_brokers(code, strings, line))
     for role, pattern in (("send", _ENVELOPE), ("receive", _RECEIVE)):
         for m in pattern.finditer(code):
             event = strings[m.start(1)]
@@ -201,7 +367,23 @@ def _extract(rel: str, text: str) -> tuple[_Site, ...]:
     # Один потребитель на файл и тип. Для shared/API-модулей допускаем и
     # имена без суффикса (например, import type { AgentActivity } from '@org/shared').
     shared = _SHARED.search(rel)
-    declared = {m[1]: m.start(1) for m in _DECL.finditer(code) if shared or _TYPE.fullmatch(m[1])}
+    declared = set()
+    pairs, stack = {}, []
+    for bracket in re.finditer(r"[{}()]", code):
+        if bracket[0] in "{(":
+            stack.append(bracket.start())
+        elif stack and code[stack[-1]] == ("{" if bracket[0] == "}" else "("):
+            pairs[stack.pop()] = bracket.start()
+        elif rel.endswith((".cs", ".ts", ".js", ".tsx")):
+            sites.append(_Site("invalid", "", line(bracket.start())))
+            break
+    if stack and rel.endswith((".cs", ".ts", ".js", ".tsx")):
+        sites.append(_Site("invalid", "", line(stack[0])))
+    for m in _DECL.finditer(code):
+        if shared or _TYPE.fullmatch(m[1]) or m[0].startswith("enum "):
+            declared.add(m[1])
+            role = "enum" if m[0].startswith("enum ") else "type"
+            sites.append(_Site(role, m[1], line(m.start(1)), fields=_schema(rel, m, code, strings, pairs)))
     uses = {}
     for m in _IMPORT.finditer(code):
         if _SHARED.search(strings[m.start(2)]):
@@ -209,7 +391,6 @@ def _extract(rel: str, text: str) -> tuple[_Site, ...]:
                 uses.setdefault(name[0], m.start(1) + name.start())
     for m in _TYPE.finditer(code):
         uses.setdefault(m[0], m.start())
-    sites.extend(_Site("type", name, line(pos)) for name, pos in declared.items())
     sites.extend(_Site("use", name, line(pos)) for name, pos in uses.items() if name not in declared)
     return tuple(sites)
 
@@ -243,56 +424,139 @@ def _read(root, rel, parent, name, st):
         return data.decode("utf-8", errors="replace")
 
 
-def _files(root: Path):
-    if root == Path(root.anchor) or root.is_symlink() or not common.source_path(root, "."):
-        return
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    parent = os.open(root, flags)
+_BROKERS = {"kafka", "rabbitmq", "masstransit"}
+_TS = (".ts", ".tsx", ".mts", ".cts")
+_BACKEND = (".cs", ".py", ".java", ".kt", ".go")
+
+
+class _Index:
+    """Снимок одного проекта; не хранит исходники или результаты чужого запроса."""
+
+    def __init__(self, project):
+        self.project = project
+        self.watch = {}
+        self.defaults = common.default_ignore()
+        self.patterns = self.defaults.copy()
+        self.files = {}
+        self.sources = []
+        self.targets = defaultdict(list)
+        self.routes = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
+        self.invalid = set()
+        self.partial = False
+
+    def add(self, rel, sites):
+        self.files[rel] = sites
+        if any(site.role == "invalid" for site in sites):
+            self.invalid.add(rel)
+        for site in sites:
+            address = _Location(self.project, rel, site.line)
+            if site.role in {"call", "send", "use"} or site.role in _BROKERS:
+                self.sources.append((site, address))
+            elif site.role == "route":
+                parts = site.name.split("/")
+                mask = tuple(i for i, part in enumerate(parts) if not part.startswith("{"))
+                key = tuple(parts[i] for i in mask)
+                self.routes[site.method, len(parts)][mask][key].append((site, address))
+            else:
+                self.targets[site.role, site.name, site.method].append((site, address))
+                if site.role == "type" and rel.endswith(_TS):
+                    self.sources.append((site, address))
+
+    def fresh(self):
+        # Изменение содержимого не меняет mtime каталога. Проверяем и сами
+        # исходники, но не обходим повторно игнорируемые каталоги и прочие файлы.
+        return (not self.partial and self.defaults == common.default_ignore()
+                and all(_signature(os.stat(path, follow_symlinks=False)) == sig
+                        for path, sig in self.watch.items()))
+
+
+_PROJECTS = OrderedDict()
+
+
+def _eligible(rel, patterns):
+    name = rel.rsplit("/", 1)[-1]
+    return (not name.startswith("test_") and name.rpartition(".")[2].lower() in _EXT
+            and ".min." not in name and common.kind_matches(rel, "code", "prod")
+            and not common.is_ignored(rel, patterns))
+
+
+def _index(project: str, root: Path) -> _Index:
+    root = Path(root).absolute()
+    key = project, root
+    index = _Index(project)
+    if root == Path(root.anchor) or not common.source_path(root, "."):
+        index.partial = True
+        return index
+    with _LOCK:
+        old = _PROJECTS.get(key)
+        if old:
+            _PROJECTS.move_to_end(key)
     try:
-        patterns = common.default_ignore()
-        for name in (".graphifyignore", ".gitignore"):
-            try:
-                st = os.stat(name, dir_fd=parent, follow_symlinks=False)
-            except FileNotFoundError:
-                continue
-            text = _read(root, name, parent, name, st)
-            if text is None:
-                return  # не удалось безопасно прочитать исключения
-            patterns.extend(p for raw in text.splitlines() if (p := common.parse_ignore_line(raw)))
-            break
-        yield from _walk(root, parent, "", patterns)
-    finally:
-        os.close(parent)
+        if old and old.fresh():
+            return old
+    except OSError:
+        pass  # путь исчез или был перемещён
+    try:
+        parent = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            index.watch[root] = _signature(os.fstat(parent))
+            for name in (".graphifyignore", ".gitignore"):
+                try:
+                    st = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                text = _read(root, name, parent, name, st)
+                if text is None:
+                    index.partial = True
+                    return index
+                index.watch[root / name] = _signature(st)
+                index.patterns.extend(p for raw in text.splitlines() if (p := common.parse_ignore_line(raw)))
+                break
+            _walk(root, parent, "", index)
+        finally:
+            os.close(parent)
+    except OSError:
+        index.partial = True
+    with _LOCK:
+        _PROJECTS[key] = index
+        if len(_PROJECTS) > 16:
+            _PROJECTS.popitem(last=False)
+    return index
 
 
-def _walk(root, parent, prefix, patterns):
-    # В отличие от os.walk, не разыменовываем ссылки даже для классификации
-    # каталогов. openat относительно открытого каталога защищает и от подмены.
+def _walk(root, parent, prefix, index):
+    # Не разыменовываем ссылки даже для классификации каталогов. openat
+    # относительно открытого каталога защищает и от подмены.
     with os.scandir(parent) as entries:
         for entry in entries:
+            if len(index.watch) >= 50000 or len(index.sources) >= 100000:
+                index.partial = True
+                break
             name = entry.name
             rel = prefix + name
-            if name.startswith(".") or _PRIVATE.search(name) or common.is_sensitive(rel):
+            if name.startswith(".") or not name.isprintable() or _PRIVATE.search(name) or common.is_sensitive(rel):
                 continue
             try:
                 if entry.is_dir(follow_symlinks=False):
-                    if name.lower() in _SKIP or common.is_sensitive(rel + "/"):
+                    if name.lower() in _SKIP or common.is_sensitive(rel + "/") or prefix.count("/") > 80:
+                        continue
+                    if not any(p.startswith("!") for p in index.patterns) and common.is_ignored(rel + "/", index.patterns):
                         continue
                     child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
                     try:
+                        index.watch[root / rel] = _signature(os.fstat(child))
                         try:
                             os.stat(".git", dir_fd=child, follow_symlinks=False)
-                        except FileNotFoundError:  # не вложенный репозиторий
-                            yield from _walk(root, child, rel + "/", patterns)
+                        except FileNotFoundError:
+                            _walk(root, child, rel + "/", index)
                     finally:
                         os.close(child)
                     continue
-                if (name.startswith("test_") or name.rpartition(".")[2].lower() not in _EXT
-                        or ".min." in name or not common.kind_matches(rel, "code", "prod")
-                        or common.is_ignored(rel, patterns) or not entry.is_file(follow_symlinks=False)):
+                if not _eligible(rel, index.patterns) or not entry.is_file(follow_symlinks=False):
                     continue
                 st = entry.stat(follow_symlinks=False)
-                key = (root, rel, _signature(st))
+                sig = index.watch[root / rel] = _signature(st)
+                key = root, rel, sig
                 with _LOCK:
                     sites = _CACHE.get(key)
                     if sites is not None:
@@ -300,16 +564,16 @@ def _walk(root, parent, prefix, patterns):
                 if sites is None:
                     text = _read(root, rel, parent, name, st)
                     if text is None:
+                        index.invalid.add(rel)
                         continue
                     sites = _extract(rel, text)
                     with _LOCK:
                         _CACHE[key] = sites
                         if len(_CACHE) > 16384:
                             _CACHE.popitem(last=False)
-                if sites:
-                    yield rel, sites
+                index.add(rel, sites)
             except OSError:
-                continue  # файл удалён/перемещён во время обхода
+                index.partial = True
 
 
 def _routes_for(index, site):
@@ -330,56 +594,38 @@ def _routes_for(index, site):
     return matches
 
 
-def links(roots: dict[str, Path], query: str = "") -> list[dict]:
-    """HTTP вызов → маршрут, WS публикация → подписка, использование DTO → объявление.
+def _candidates(indexes, site):
+    if site.role == "call":
+        matches = [item for index in indexes for item in _routes_for(index.routes, site)]
+        # Предпочтение статического пути должно действовать и между проектами.
+        if len(matches) > 1:
+            best = min(t.name.count("{") for t, _ in matches)
+            matches = [item for item in matches if item[0].name.count("{") == best]
+        return "http", matches
+    if site.role in _BROKERS:
+        kind = site.role if site.method == "queue" else site.method
+        relation, key = site.role, ("listen", site.name, kind)
+    elif site.role == "send":
+        relation, key = "ws", ("receive", site.name, "")
+    else:
+        relation, key = "dto", ("type", site.name, "")
+    return relation, [item for index in indexes for item in index.targets.get(key, ())
+                      if site.role != "type" or item[1].file.endswith(_BACKEND)]
 
-    roots — уже выбранные вызывающим кодом проекты реестра. Все пути в результате
-    относительные, строки с единицы. Ни реестр, ни соседние проекты не сканируются.
-    """
-    targets = defaultdict(list)
-    routes = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
-    sources = []
-    for project, root in roots.items():
-        try:
-            for rel, sites in _files(Path(root).absolute()):
-                for site in sites:
-                    address = _Location(project, rel, site.line)
-                    if site.role in {"call", "send", "use"}:
-                        sources.append((site, address))
-                    elif site.role == "route":
-                        parts = site.name.split("/")
-                        mask = tuple(i for i, part in enumerate(parts) if not part.startswith("{"))
-                        key = tuple(parts[i] for i in mask)
-                        routes[site.method, len(parts)][mask][key].append((site, address))
-                    else:
-                        targets[site.role, site.name].append((site, address))
-                        if site.role == "type" and rel.endswith((".ts", ".tsx", ".mts", ".cts")):
-                            sources.append((site, address))
-        except OSError:
-            continue  # рабочее дерево недоступно
 
+def _edges(indexes, query=""):
     needle = query.strip().casefold()
     pattern = _PARAM.sub("{}", needle) if "/" in needle else ""
-    result = []
-    for site, source in sources:
-        if site.role == "call":
-            relation = "http"
-            candidates = _routes_for(routes, site)
-        elif site.role == "send":
-            relation = "ws"
-            candidates = targets.get(("receive", site.name), ())
-        else:
-            relation = "dto"
-            candidates = targets.get(("type", site.name), ())
-            if site.role == "type":
-                candidates = [(t, loc) for t, loc in candidates
-                              if loc.file.endswith((".cs", ".py", ".java", ".kt", ".go"))]
+    for site, source in (item for index in indexes for item in index.sources):
+        relation, candidates = _candidates(indexes, site)
         for other, target in candidates:
             if relation == "http":
                 contract = f"{site.method} {other.name}"
                 parameter = "{" in other.name
                 details = "метод и шаблон пути" if parameter else "метод и точный путь"
                 score = 0.86 if parameter else 0.95
+            elif relation in _BROKERS:
+                contract, details, score = site.name, "публикация и обработчик: " + site.method, 0.88
             elif relation == "ws":
                 contract, details, score = site.name, "публикация и подписка: имя события", 0.85
             elif site.role == "type":
@@ -389,9 +635,19 @@ def links(roots: dict[str, Path], query: str = "") -> list[dict]:
             if needle and needle not in " ".join((relation, contract, *source[:2], *target[:2])).casefold():
                 if not (relation == "http" and pattern and pattern in _PARAM.sub("{}", contract.casefold())):
                     continue
-            if len(candidates) > 1 and relation != "ws":
+            if len(candidates) > 1 and relation in {"http", "dto"}:
                 details += f", кандидатов: {len(candidates)}"
                 score -= 0.15
-            result.append(dict(relation=relation, contract=contract, details=details, confidence=round(score, 2),
-                               source=source._asdict(), target=target._asdict()))
-    return sorted(result, key=lambda r: (-r["confidence"], r["contract"], *r["source"].values(), *r["target"].values()))
+            yield dict(relation=relation, contract=contract, details=details, confidence=round(score, 2),
+                       source=source._asdict(), target=target._asdict())
+
+
+def links(roots: dict[str, Path], query: str = "") -> list[dict]:
+    """HTTP вызов → маршрут, WS и брокеры → подписка, использование DTO → объявление.
+
+    roots — уже выбранные вызывающим кодом проекты реестра. Все пути в результате
+    относительные, строки с единицы. Ни реестр, ни соседние проекты не сканируются.
+    """
+    indexes = [_index(project, root) for project, root in roots.items()]
+    return sorted(_edges(indexes, query),
+                  key=lambda r: (-r["confidence"], r["contract"], *r["source"].values(), *r["target"].values()))

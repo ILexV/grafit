@@ -26,6 +26,8 @@ class Graph:
                 if parent in p["ids"] and (p["all"] or rel in p["rels"]):
                     rows.append((parent, rel, *self.nodes[child][:4]))
             rows.sort(key=lambda r: (r[0], r[2], r[1]))
+        elif "file" in p:
+            rows = [(nid, label, loc) for nid, label, _, sf, loc in self.nodes.values() if sf == p["file"]]
         elif "forms" in p:
             rows = [n for n in self.nodes.values() if n[1].lower() in p["forms"]
                     and ("sf" not in p or n[3] == p["sf"])]

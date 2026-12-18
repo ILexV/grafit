@@ -21,6 +21,8 @@ dependencies = [
   # для e5). Должна совпадать с PINNED_FASTEMBED в grafit/cli.py и Dockerfile.embed —
   # иначе фоллбэк-эмбеддер выдаст вектора, несовместимые с индексом. Сменил → load --no-cache.
   "fastembed==0.8.0",
+  "cryptography>=3.4",
+  "tokenizers>=0.15",
   "falkordb>=1.0",
   "numpy>=1.21",
   "mcp>=1.0",

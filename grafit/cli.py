@@ -217,12 +217,15 @@ def _query(args):
     if args.rerank:
         reranker, rname = search.get_reranker(threads=args.threads)
     g = common.connect(args.host, args.port).select_graph(name)
+    live = None if args.graph else common.project_root()
+    freshness = common.graph_freshness(name, live)
     res = search.search_ex(g, qvec, args.question, k=args.k, cand=args.cand,
                            test_penalty=args.test_penalty, hybrid=args.hybrid,
                            lex_weight=args.lex_weight, drop_generic=not args.no_generic_filter,
-                           reranker=reranker, kind=args.kind)
+                           reranker=reranker, kind=args.kind, project=name, freshness=freshness,
+                           config=cfg, endpoint=(args.host, args.port))
     rows = res["rows"]
-    fresh = common.freshness_line(name, live_root=(None if args.graph else common.project_root()))
+    fresh = common.freshness_line(name, live_root=live, f=freshness)
     if not res["candidates"]:
         print(f"{fresh}\nграф '{name}': пуст (залит ли проект? `grafit load`)"); return
     if not rows:
@@ -249,7 +252,7 @@ def _query(args):
         print(f"\n● {label}  ({ft}){tag}{sc}")
         if sf:
             print(f"   {sf}:{loc}   сообщество: {clabel}")
-        if args.snippet:
+        if args.snippet and not common.synthetic_node(nid):
             snip = common.read_snippet(root, sf, loc, window=3, max_chars=240, cache=fcache)
             for ln in snip.splitlines():
                 print(f"     │ {ln}")
@@ -350,6 +353,27 @@ def _bench(args):
     print(bench.format_table(res))
     if args.json:
         Path(args.json).write_text(json.dumps(res, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def _analyze(args):
+    """Тот же контракт JSON и те же фильтры профиля, что у MCP, без запуска сервера."""
+    from . import mcp_server as server
+    server.HOST, server.PORT = args.host, args.port
+    name = "grafit_" + args.tool.removeprefix("grafit_")
+    if name not in server._TOOLS or name == "grafit_feedback":
+        sys.exit("Неизвестный или отключённый инструмент чтения")
+    try:
+        params = json.loads(sys.stdin.read() if args.json == "-" else args.json)
+        if not isinstance(params, dict):
+            sys.exit("Нужен JSON-объект с аргументами инструмента")
+        if getattr(args, "workspace", None):
+            os.environ["GRAFIT_WORKSPACE"] = args.workspace
+        if getattr(args, "offline", False):
+            params["offline"] = True
+        result = server._validated(server._TOOLS[name])(**params)
+    except ValueError as exc:
+        sys.exit(str(exc))
+    print(json.dumps(result, ensure_ascii=False) if not isinstance(result, str) else result)
 
 
 def _mcp(args):
@@ -509,6 +533,18 @@ def main():
     p.add_argument("--json", default=None, help="сохранить сырые ранги в файл")
     p.add_argument("--threads", type=int, default=4)
     p.set_defaults(fn=_bench)
+
+    from . import quality
+    quality.add_parser(sub)
+    p = sub.add_parser("analyze", help="вызвать инструмент чтения без MCP-клиента")
+    p.add_argument("tool", help="например review_diff, change_plan, data_flow, test_selection")
+    p.add_argument("--json", default="{}", help="JSON-аргументы или - для stdin")
+    p.set_defaults(fn=_analyze)
+    p = sub.add_parser("orchestrate", help="проекты и активные задачи: влияние, связи, конфликты, схема")
+    p.add_argument("--json", default="-", help="JSON-манифест или - для stdin (по умолчанию)")
+    p.add_argument("--workspace", help="доверенный projects.json с id и path для каждого проекта")
+    p.add_argument("--offline", action="store_true", help="не подключаться к FalkorDB")
+    p.set_defaults(fn=_analyze, tool="orchestrate")
 
     p = sub.add_parser("mcp", help="запустить MCP-сервер (stdio)"); p.set_defaults(fn=_mcp)
 

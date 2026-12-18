@@ -640,7 +640,8 @@ class RemoteEmbedder:
         self.model = model
         self.timeout = timeout
 
-    def embed(self, texts, batch_size: int = 64, parallel=None, **_):
+    def embed(self, texts, batch_size: int = 64, parallel=None, *, priority="background", **_):
+        """Индексация по умолчанию фоновая. Поиск передаёт priority='interactive'."""
         import json as _json
         import urllib.request
 
@@ -648,7 +649,8 @@ class RemoteEmbedder:
         texts = list(texts)
         for i in range(0, len(texts), batch_size):
             chunk = texts[i:i + batch_size]
-            payload = _json.dumps({"texts": chunk, "batch_size": batch_size}).encode("utf-8")
+            payload = _json.dumps({"texts": chunk, "batch_size": batch_size,
+                                   "priority": priority}).encode("utf-8")
             req = urllib.request.Request(
                 self.url + "/embed", data=payload,
                 headers={"Content-Type": "application/json"})
@@ -970,8 +972,10 @@ def is_test_path(sf: str | None) -> bool:
 
 
 # Структурные связи (извлечены из AST — высокое доверие) vs выводные (по смыслу/LLM).
-STRUCTURAL_RELATIONS = {
-    "calls", "calls_ts", "references", "method", "contains", "imports", "imports_from",
+DOTNET_RELATIONS = {"di_registers", "mediatr_send", "mediatr_handler", "ef_dbset",
+                    "ef_entity", "ef_access", "ef_table", "ef_migration"}
+STRUCTURAL_RELATIONS = DOTNET_RELATIONS | {
+    "calls", "calls_ts", "calls_roslyn", "references", "method", "contains", "imports", "imports_from",
     "implements", "inherits", "defines", "re_exports",
 }
 
@@ -1197,7 +1201,7 @@ def node_texts(n: dict, comm_labels: dict, root=None, cache=None, snippets=True)
     кластеризация) — в ключе кэша эмбеддингов она инвалидировала бы его целиком.
     Сниппет/доки/UI-текст читаются ОДИН раз на узел."""
     parts = [n.get("label", "")]
-    if snippets:
+    if snippets and not n.get("no_snippet"):
         sf, loc = n.get("source_file"), n.get("source_location")
         parts.append(read_snippet(root, sf, loc, cache=cache))
         parts.append(read_leading_comments(root, sf, loc, cache=cache))
@@ -1211,6 +1215,10 @@ def node_texts(n: dict, comm_labels: dict, root=None, cache=None, snippets=True)
     cl = comm_labels.get(str(n.get("community")))
     join = lambda ps: strip_control(" | ".join(p for p in ps if p))
     return join(parts + ([cl] if cl else []) + tail), join(parts + tail)
+
+
+def synthetic_node(nid: str) -> bool:
+    return nid.startswith(("sql:", "frontend:")) or (nid.startswith("embedded:") and ":sql:" in nid.lower())
 
 
 def node_text(n: dict, comm_labels: dict, root=None, cache=None, snippets=True,

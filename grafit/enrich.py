@@ -204,9 +204,16 @@ def _merge_calls(links, calls):
             edge['relation'] = relation
 
 
-def augment(root: Path, nodes: list, links: list) -> None:
+def augment(root: Path, nodes: list, links: list, *, files=None) -> None:
     """Дополнить узлы и рёбра на месте. Не изменяет graph.json и исходники."""
+    from . import frontend_sql, roslyn
     root = root.resolve()
+    _augment_sources(root, nodes, links)
+    roslyn.augment(root, nodes, links)
+    frontend_sql.augment(root, nodes, links, files=files)
+
+
+def _augment_sources(root, nodes, links):
     patterns = common.load_ignore_patterns(root)
     grouped = {}
     for n in nodes:

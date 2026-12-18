@@ -1,0 +1,2384 @@
+{
+  "grafit": {
+    "language": "Python",
+    "repo": "https://github.com/ILexV/grafit",
+    "revision": "77d0aa2efd14675fa016f68872c36689635e7da1",
+    "license": "MIT License\n\nCopyright (c) 2026 Grafit contributors\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.",
+    "files": {
+      "grafit/common.py": "661ef5496484b973c36530c85ab46c2c7223592da544ef4f0f3dd53cd63228b1",
+      "grafit/decls.py": "c54da6f1dbb87e7321cb5eb9cc952841de84e4e20d7ac85b3e3e552a0430864b",
+      "grafit/dupes.py": "1b585f4e07b25f6e97fb74ca7aac74e6d034e4269143564555fca2e2a9092b16",
+      "grafit/index.py": "f83883562793e2892b966032560843100198f26efaeac466561cd5b383c36497",
+      "grafit/insights.py": "95efff381bda76de6c7754b343049555e3de2779341ed19cf9cb5f198b7fa035",
+      "grafit/nav.py": "8dc0c78ab0670fd67cc0db0a6127f34c08367e587868f48b7d2cdfd3d82a2e88",
+      "grafit/refresh.py": "e8a46e9f17239aa47f70c4037cbc67af65492f9c82e9936b2ff9b6462c268a00",
+      "grafit/reports.py": "7c745336abd5802dac831d99a4c02bb738e982e5b4e2a2cbb4273474d413f2fd",
+      "grafit/search.py": "69ab855920a45259b9bd537f8eeb1a6388422d70d660dc920dddd13d4fa79160",
+      "grafit/sources.py": "8035307ccf3b4caa58fe6d7eb86ba9bfe102d493556f9d4490372cf809786b7d",
+      "grafit/cleanup.py": "2bf6bed0eb14127a1cbd79362c09cb949a334e9e0aa75e9077d745e88b0a269f",
+      "grafit/bench.py": "73e077212ba70ab00cb6c433f4c2443cda367476c3ef36589d42932786983ab7"
+    },
+    "definitions": [
+      {
+        "path": "grafit/bench.py",
+        "name": "first_rank",
+        "line": 32,
+        "source": "def first_rank(rows, expect) -> int | None:\n    \"\"\"1-based ранг первой ожидаемой строки (rows: (label, sf, members)) или None.\"\"\"\n    for i, (label, sf, members) in enumerate(rows, 1):\n        if row_matches(label, sf, expect, members):\n            return i\n    return None"
+      },
+      {
+        "path": "grafit/cleanup.py",
+        "name": "cleanup_stale",
+        "line": 57,
+        "source": "def cleanup_stale(*, apply: bool = False, graph: str | None = None,\n                  host: str = \"localhost\", port: int = 6399):\n    \"\"\"Кандидаты только из реестра, не из GRAPH.LIST, meta.json или списка каталогов.\"\"\"\n    db = None\n    meta = common.load_meta()\n    for name, path in sorted(common.load_registry().items()):\n        if graph is not None and graph != name:\n            continue\n        if not _candidate(name, path, meta.get(name, {}), host, port):\n            continue\n        if not apply:"
+      },
+      {
+        "path": "grafit/common.py",
+        "name": "project_root",
+        "line": 35,
+        "source": "def project_root(start: Path | None = None) -> Path:\n    start = start or Path.cwd()\n    try:\n        top = subprocess.run(\n            [\"git\", \"-C\", str(start), \"rev-parse\", \"--show-toplevel\"],\n            capture_output=True, text=True, check=True,\n        ).stdout.strip()\n        if top:\n            return Path(top)\n    except Exception:\n        pass\n    return Path(start).resolve()"
+      },
+      {
+        "path": "grafit/common.py",
+        "name": "graph_name",
+        "line": 54,
+        "source": "def graph_name(explicit: str | None = None, root: Path | None = None) -> str:\n    if explicit:\n        return sanitize(explicit)\n    return sanitize((root or project_root()).name)"
+      },
+      {
+        "path": "grafit/common.py",
+        "name": "load_registry",
+        "line": 60,
+        "source": "def load_registry() -> dict:\n    return json.loads(REGISTRY_PATH.read_text()) if REGISTRY_PATH.exists() else {}"
+      },
+      {
+        "path": "grafit/common.py",
+        "name": "register",
+        "line": 68,
+        "source": "def register(name: str, root: Path) -> None:\n    \"\"\"Записать graph->path; упасть при коллизии имён разных проектов.\"\"\"\n    reg = load_registry()\n    prev = reg.get(name)\n    ap = str(root)\n    if prev and prev != ap:\n        sys.exit(\n            f\"КОЛЛИЗИЯ ИМЁН: граф '{name}' уже занят проектом {prev}.\\n\"\n            f\"Текущий проект: {ap}\\nЗапусти с явным именем: --graph <уникальное_имя>\"\n        )\n    reg[name] = ap\n    save_registry(reg)"
+      },
+      {
+        "path": "grafit/common.py",
+        "name": "atomic_json",
+        "line": 120,
+        "source": "def atomic_json(path: Path, data: dict, *, compact: bool = False) -> None:\n    import tempfile\n    path.parent.mkdir(parents=True, exist_ok=True)\n    with tempfile.NamedTemporaryFile(dir=path.parent, mode=\"w\", encoding=\"utf-8\",\n                                     delete=False) as out:\n        tmp = Path(out.name)\n        try:\n            json.dump(data, out, indent=None if compact else 2, ensure_ascii=False)\n            out.close()\n            tmp.replace(path)\n        finally:\n            tmp.unlink(missing_ok=True)"
+      },
+      {
+        "path": "grafit/common.py",
+        "name": "acquire_load_lock",
+        "line": 161,
+        "source": "def acquire_load_lock(wait: bool = True, timeout: float | None = None) -> bool:\n    \"\"\"Глобальный межпроцессный семафор на `grafit load`: не больше max_loads() заливок\n    на машину (слоты — flock на load.lock, load.lock.1, …).\n\n    Хуки разных проектов и быстрые коммиты подряд иначе запускают N конкурентных\n    заливок, которые молотят общий эмбед-сервис (см. инцидент 2026-06-17). fd держится\n    до конца процесса — ОС снимает замок при exit (в т.ч. при kill).\n\n    Ожидание ОГРАНИЧЕНО timeout (env GRAFIT_LOAD_LOCK_TIMEOUT, по умолч. 2 ч): зависший load"
+      },
+      {
+        "path": "grafit/common.py",
+        "name": "release_load_lock",
+        "line": 203,
+        "source": "def release_load_lock() -> None:\n    \"\"\"Снять глобальный замок (между проходами rerun-цикла — дать ход другим проектам).\"\"\"\n    global _LOAD_LOCK_FD\n    if _LOAD_LOCK_FD is None:\n        return\n    try:\n        import fcntl\n        fcntl.flock(_LOAD_LOCK_FD, fcntl.LOCK_UN)\n    except Exception:\n        pass\n    try:\n        _LOAD_LOCK_FD.close()\n    except Exception:\n        pass\n    _LOAD_LOCK_FD = None"
+      },
+      {
+        "path": "grafit/common.py",
+        "name": "request_rerun",
+        "line": 274,
+        "source": "def request_rerun(name: str) -> None:\n    \"\"\"Пометить: проекту нужен ещё один проход (изменения пришли, пока шла заливка).\"\"\"\n    try:\n        HOME.mkdir(parents=True, exist_ok=True)\n        _rerun_path(name).touch()\n    except Exception:\n        pass"
+      },
+      {
+        "path": "grafit/common.py",
+        "name": "parse_ignore_line",
+        "line": 344,
+        "source": "def parse_ignore_line(raw: str) -> str:\n    \"\"\"Строка .graphifyignore → шаблон, как у graphify (detect._parse_gitignore_line): срезает\n    инлайн-комментарий ` # …` (решётка после пробела), `\\\\#` → `#`, хвостовые пробелы. Без\n    этого `.scratch/   # черновики` не совпадал ни с чем, и каталог «игнорировался» только для\n    graphify, но не для grafit.\"\"\"\n    line = raw.rstrip(\"\\n\\r\").lstrip()\n    if not line or line.startswith(\"#\"):\n        return \"\"\n    line = re.sub(r\"\\s+#+[^\\\\].*$\", \"\", line)\n    line = line.replace(\"\\\\#\", \"#\")"
+      },
+      {
+        "path": "grafit/common.py",
+        "name": "ignore_sha",
+        "line": 388,
+        "source": "def ignore_sha(patterns: list[str]) -> str:\n    \"\"\"Отпечаток набора шаблонов игнора: сменился — граф надо перезалить (узлы отфильтруются\n    заново), даже если graph.json тот же.\"\"\"\n    return hashlib.sha1(\"\\n\".join(patterns).encode(\"utf-8\")).hexdigest()[:16]"
+      },
+      {
+        "path": "grafit/common.py",
+        "name": "is_ignored",
+        "line": 418,
+        "source": "def is_ignored(rel: str, patterns: list[str]) -> bool:\n    \"\"\"Путь (относительно корня) исключён .graphifyignore? gitignore-подобно: last-match-wins,\n    `!` возвращает, `dir/` — каталог, шаблон со `/` привязан к корню, `**/x/` — на любой глубине.\"\"\"\n    rel = rel.replace(\"\\\\\", \"/\")\n    while rel.startswith(\"./\"):\n        rel = rel[2:]\n    hit = False\n    for pat in patterns:\n        neg = pat.startswith(\"!\")\n        if _ignore_match(rel, pat[1:] if neg else pat):\n            hit = not neg\n    return hit"
+      },
+      {
+        "path": "grafit/common.py",
+        "name": "graph_freshness",
+        "line": 460,
+        "source": "def graph_freshness(name: str, live_root=None) -> dict:\n    \"\"\"Насколько граф name отстал от текущего git-состояния рабочего дерева.\n\n    Состояния: fresh | dirty | behind | diverged | unknown. live_root — дерево, с\n    которым сравниваем (cwd-проект для MCP; meta.root как fallback для CLI).\n    Плюс changed — все файлы, изменённые после сборки (для метки у узлов), и code_changed —\n    только файлы кода графа: по ним решаем, устарел ли граф (доки/прочее его не меняют).\n    \"\"\"\n    from . import sources\n    meta = load_meta().get(name)\n    if not meta:"
+      },
+      {
+        "path": "grafit/common.py",
+        "name": "make_embedder",
+        "line": 680,
+        "source": "def make_embedder(model_name: str, threads: int = 4):\n    \"\"\"Общий сервис эмбеддингов, если он сконфигурирован и совместим; иначе локальный fastembed.\n\n    Безопасность векторов: remote используется ТОЛЬКО если совпадают и модель, и версия\n    fastembed (вектора зависят от реализации — напр. CLS↔mean pooling между версиями).\n    Эталон версии — config['fastembed'] (версия, на которой собран индекс). При\n    недоступности/несовпадении честно предупреждаем и грузим модель локально.\n    \"\"\"\n    url = embed_url()\n    if url:"
+      },
+      {
+        "path": "grafit/common.py",
+        "name": "query_all",
+        "line": 730,
+        "source": "def query_all(graph, cypher: str, order: str, params: dict | None = None) -> list:\n    \"\"\"Все строки запроса постранично (ORDER BY order SKIP/LIMIT) — без обрезки RESULTSET_SIZE.\n    cypher заканчивается на RETURN …; order — выражение стабильного порядка (обычно id узла).\"\"\"\n    out, skip = [], 0\n    while True:\n        part = graph.query(f\"{cypher} ORDER BY {order} SKIP $__skip LIMIT $__lim\",\n                           params={**(params or {}), \"__skip\": skip, \"__lim\": PAGE}).result_set\n        out.extend(part)\n        if len(part) < PAGE:"
+      },
+      {
+        "path": "grafit/common.py",
+        "name": "is_sensitive",
+        "line": 751,
+        "source": "def is_sensitive(sf: str) -> bool:\n    parts = (sf or \"\").lower().replace(\"\\\\\", \"/\").split(\"/\")\n    return (any(p in {\"..\", \".git\", \".ssh\", \".gnupg\", \".aws\", \".sonarqube\", \"secrets\",\n                      \"id_rsa\", \"id_ed25519\", \"credentials\", \".npmrc\", \".netrc\"}\n                or p.startswith((\".env\", \".secrets\", \"secrets.\", \"credentials.\")) for p in parts)\n            or parts[-1].endswith((\".key\", \".pem\", \".pfx\", \".p12\", \".env\"))\n            or \"/server/data/\" in f\"/{'/'.join(parts)}/\")"
+      },
+      {
+        "path": "grafit/common.py",
+        "name": "source_path",
+        "line": 760,
+        "source": "def source_path(root, sf: str) -> Path | None:\n    \"\"\"Путь внутри рабочего дерева, без ссылок, служебных хранилищ и секретов.\"\"\"\n    if not sf or \"\\0\" in sf:\n        return None\n    base = Path(root or \".\").absolute()\n    path = base / sf\n    try:\n        rel = path.relative_to(base)\n    except ValueError:\n        return None\n    if is_sensitive(rel.as_posix()):\n        return None\n    try:\n        return path if path.resolve() == path else None\n    except (OSError, RuntimeError, ValueError):\n        return None"
+      },
+      {
+        "path": "grafit/common.py",
+        "name": "read_leading_comments",
+        "line": 815,
+        "source": "def read_leading_comments(root, source_file, loc, cache=None, max_scan=15, max_chars=300) -> str:\n    \"\"\"Блок doc-комментария НЕПОСРЕДСТВЕННО над объявлением (source_location).\n\n    read_snippet читает тело ВНИЗ от объявления, поэтому doc-комментарии над сигнатурой\n    (C# ///, JS/TS /**, ведущие //) в эмбеддинг не попадают. Здесь собираем их, пропуская\n    атрибуты/декораторы ([..] / @..) и пустые строки между комментарием и объявлением,\n    чистим маркеры комментов и XML-теги (<summary> и т.п.) — остаётся осмысленный текст.\"\"\""
+      },
+      {
+        "path": "grafit/common.py",
+        "name": "strip_control",
+        "line": 864,
+        "source": "def strip_control(s):\n    \"\"\"Убрать управляющие символы (кроме \\\\t\\\\n\\\\r), ломающие парсер параметров FalkorDB.\"\"\"\n    if not isinstance(s, str):\n        return s\n    return _CONTROL_RE.sub(\"\", s)"
+      },
+      {
+        "path": "grafit/common.py",
+        "name": "emb_cache_get",
+        "line": 902,
+        "source": "def emb_cache_get(conn, model: str, hashes: list) -> dict:\n    \"\"\"hash -> np.float32-вектор для присутствующих ключей. {} при недоступности.\"\"\"\n    if conn is None or not hashes:\n        return {}\n    import numpy as np\n    uniq = list(dict.fromkeys(hashes))   # без дублей в HMGET\n    try:\n        vals = conn.hmget(_emb_key(model), uniq)\n    except Exception:\n        return {}\n    out = {}\n    for h, v in zip(uniq, vals):\n        if v:\n            out[h] = np.frombuffer(v, dtype=\"float32\")\n    return out"
+      },
+      {
+        "path": "grafit/common.py",
+        "name": "is_generic",
+        "line": 946,
+        "source": "def is_generic(label: str | None) -> bool:\n    \"\"\"Шумовой/генерик-узел (тип, дженерик-параметр, примитив, xUnit-атрибут)?\"\"\"\n    if not label:\n        return True\n    l = label.strip().lower().rstrip(\"()\")\n    if l in GENERIC_LABELS:\n        return True\n    raw = label.strip()\n    if len(raw) <= 2 and raw.isalpha() and raw[0].isupper():  # дженерик-параметры T, K, TV\n        return True\n    return False"
+      },
+      {
+        "path": "grafit/common.py",
+        "name": "is_test_path",
+        "line": 959,
+        "source": "def is_test_path(sf: str | None) -> bool:\n    \"\"\"Узел из тестов? (Tests/, *.test.*, *.spec.*, *Tests.cs, e2e-tests).\"\"\"\n    if not sf:\n        return False\n    s = sf.lower()\n    if \".test.\" in s or \".spec.\" in s or s.endswith(\"tests.cs\") or s.endswith(\"test.cs\"):\n        return True\n    for p in s.split(\"/\"):\n        if p in (\"tests\", \"test\") or p.endswith(\"-tests\") or p.endswith(\"-test\") or p.endswith(\".tests\"):\n            return True\n    return False"
+      },
+      {
+        "path": "grafit/common.py",
+        "name": "extract_ui_text",
+        "line": 1143,
+        "source": "def extract_ui_text(root, sf, loc, cache=None, max_chars=240) -> str:\n    \"\"\"Значимые надписи из тела frontend-узла (JSX-текст + UI-атрибуты + многословные литералы).\"\"\"\n    if layer_of(sf) != \"frontend\" or is_test_path(sf) or not loc:\n        return \"\"\n    nums = re.findall(r\"\\d+\", str(loc))\n    if not nums:\n        return \"\"\n    p = (Path(root) / sf) if root else Path(sf)\n    key = str(p)\n    if cache is None:\n        cache = {}\n    if key not in cache:\n        try:\n            cache[key] = p.read_text(encoding=\"utf-8\", errors=\"ignore\").splitlines()"
+      },
+      {
+        "path": "grafit/common.py",
+        "name": "node_texts",
+        "line": 1191,
+        "source": "def node_texts(n: dict, comm_labels: dict, root=None, cache=None, snippets=True) -> tuple[str, str]:\n    \"\"\"(текст для выдачи/full-text С меткой сообщества, текст для эмбеддинга/кэша БЕЗ неё).\n\n    Порядок: label → сниппет → путь → сообщество → тип. label+сниппет первыми,\n    чтобы при обрезке по лимиту токенов не терялось имя символа + сигнатура.\n    Метку сообщества graphify регенерирует при каждой пересборке (недетерминированная\n    кластеризация) — в ключе кэша эмбеддингов она инвалидировала бы его целиком."
+      },
+      {
+        "path": "grafit/decls.py",
+        "name": "changed_lines",
+        "line": 91,
+        "source": "def changed_lines(root, rel: str, base: str = \"HEAD\") -> set[int] | None:\n    \"\"\"Номера строк рабочего файла, добавленных/изменённых относительно base (git diff -U0).\n    None — файл не отслеживается git (новый целиком) или git недоступен.\"\"\"\n    def git(*a):\n        return subprocess.run([\"git\", \"-C\", str(root), *a], capture_output=True, text=True)\n    try:\n        if git(\"ls-files\", \"--error-unmatch\", \"--\", rel).returncode != 0:\n            return None\n        r = git(\"diff\", \"-U0\", base, \"--\", rel)\n    except OSError:\n        return None"
+      },
+      {
+        "path": "grafit/decls.py",
+        "name": "new_names",
+        "line": 122,
+        "source": "def new_names(path: str, old: str, new: str) -> set[str]:\n    \"\"\"Имена, объявленные в new, но не в old (правка Edit: old_string → new_string).\"\"\"\n    return {n for n, _ in declarations(path, new)} - {n for n, _ in declarations(path, old)}"
+      },
+      {
+        "path": "grafit/dupes.py",
+        "name": "shingles",
+        "line": 204,
+        "source": "def shingles(text: str | None, k: int = 4) -> frozenset:\n    \"\"\"Множество k-грамм токенов исходника (для Jaccard-оценки буквального совпадения).\n    Токен = идентификатор или одиночный знак пунктуации; k-грамма устойчивее к переименованию\n    отдельных переменных, чем сравнение по словам. Чистая функция — тестируется напрямую.\"\"\"\n    toks = _TOKEN_RE.findall(text or \"\")\n    if len(toks) < k:\n        return frozenset([\" \".join(toks)]) if toks else frozenset()\n    return frozenset(\" \".join(toks[i:i + k]) for i in range(len(toks) - k + 1))"
+      },
+      {
+        "path": "grafit/dupes.py",
+        "name": "jaccard",
+        "line": 214,
+        "source": "def jaccard(a: frozenset, b: frozenset) -> float:\n    \"\"\"|A∩B| / |A∪B| — доля общих шинглов (0..1). 0 при пустом любом из множеств.\"\"\"\n    if not a or not b:\n        return 0.0\n    inter = len(a & b)\n    return inter / (len(a) + len(b) - inter)"
+      },
+      {
+        "path": "grafit/dupes.py",
+        "name": "is_copy",
+        "line": 238,
+        "source": "def is_copy(a, b) -> bool:\n    \"\"\"a, b = (label, sf, text): одна функция, скопированная в другой файл?\"\"\"\n    return _is_copy(a[0], a[1], shingles(code_part(*a)), b[0], b[1], shingles(code_part(*b)))"
+      },
+      {
+        "path": "grafit/dupes.py",
+        "name": "cluster_pairs",
+        "line": 266,
+        "source": "def cluster_pairs(pairs: list[tuple]) -> list[set]:\n    \"\"\"Сгруппировать пары (a_id, b_id, dist, …) в кластеры связности (union-find).\n\n    Транзитивно: если A~B и B~C, то {A,B,C} — один кластер дублирующегося кода. Чистая\n    функция (без графа) — тестируется напрямую.\"\"\"\n    parent: dict = {}\n\n    def find(x):\n        parent.setdefault(x, x)\n        root = x\n        while parent[root] != root:\n            root = parent[root]\n        while parent[x] != root:        # path compression\n            parent[x], x = root, parent[x]\n        return root\n"
+      },
+      {
+        "path": "grafit/dupes.py",
+        "name": "auto_kind",
+        "line": 339,
+        "source": "def auto_kind(sf: str | None) -> str:\n    \"\"\"kind по умолчанию для similar — по месту самого символа: продуктовый код ищет дубли в\n    продуктовом (prod: без тестов, доков, служебных .claude/.scratch), тест — в тестах,\n    служебный/прочий код — во всём коде.\"\"\"\n    if common.is_test_path(sf):\n        return \"tests\"\n    return \"prod\" if common.kind_matches(sf, \"code\", \"prod\") else \"code\""
+      },
+      {
+        "path": "grafit/dupes.py",
+        "name": "split_near",
+        "line": 348,
+        "source": "def split_near(rows, threshold: float, k: int) -> tuple[list, list]:\n    \"\"\"(вероятные дубли dist≤threshold — до k, ближайшие ЗА порогом — добор до k).\n\n    Порог не отсекает выдачу: шкала e5 сжата, и дубль по смыслу другой формы (тот же\n    Intl.NumberFormat внутри switch) лежит на 0.10–0.12 — ровно там, где обрывался старый\n    ответ «похожих нет». Ближайшие за порогом показываем со score, решает чтение кода.\"\"\"\n    dup = [r for r in rows if r[6] <= threshold][:k]\n    near = [r for r in rows if r[6] > threshold][:max(0, k - len(dup))]"
+      },
+      {
+        "path": "grafit/dupes.py",
+        "name": "worktree_text",
+        "line": 419,
+        "source": "def worktree_text(root, sf: str, symbol: str, cache=None, line: int | None = None) -> dict | None:\n    \"\"\"Текст символа из ТЕКУЩЕЙ версии файла (рабочее дерево) в том же формате, что узел\n    при индексации, — для проверки «не дублирует ли только что написанный код старый», даже\n    если символа ещё нет в графе. line — строка объявления, если известна (иначе первое\n    вхождение имени). None — файла/символа нет.\"\"\"\n    cache = {} if cache is None else cache\n    lines = common._file_lines(root, sf, cache)\n    if not lines:\n        return None"
+      },
+      {
+        "path": "grafit/index.py",
+        "name": "ensure_graph_json",
+        "line": 18,
+        "source": "def ensure_graph_json(project: Path, build: bool) -> Path:\n    gj = common.source_path(project, \"graphify-out/graph.json\")\n    if gj is None:\n        sys.exit(\"недопустимый путь graphify-out/graph.json\")\n    if gj.exists():\n        return gj\n    if build and _have_graphify():\n        common.log(\"graph.json нет — строю через graphify ...\")\n        subprocess.run([\"graphify\", \".\"], cwd=str(project), check=True)\n        if gj.exists():\n            return gj\n    sys.exit(f\"нет {gj}.\\nПострой граф: `graphify .` в корне проекта \""
+      },
+      {
+        "path": "grafit/index.py",
+        "name": "drop_ignored",
+        "line": 33,
+        "source": "def drop_ignored(root, nodes, links, patterns):\n    \"\"\"Отбросить узлы из файлов под игнором и рёбра к ним → (nodes, links, сколько выкинуто).\n\n    graphify при `update` пересобирает только код: doc-узлы (.md из LLM-извлечения) каталога,\n    который позже добавили в .graphifyignore, остаются в graph.json навсегда (hr: 247 узлов\n    .scratch/*.md). Фильтр на заливке убирает их из FalkorDB без полной пересборки graphify.\"\"\"\n    files = {n.get(\"source_file\") for n in nodes}\n    excluded = {sf for sf in files if sf and (common.source_path(root, sf) is None"
+      },
+      {
+        "path": "grafit/insights.py",
+        "name": "risk",
+        "line": 44,
+        "source": "def risk(graph, symbol: str) -> dict:\n    \"\"\"Риск по наблюдаемому радиусу изменения. Не вероятность поломки и не coverage.\"\"\"\n    node = nav.resolve_node(graph, symbol) if symbol.strip() else None\n    if not node or not _visible(node[\"sf\"]) or node[\"ft\"] != \"code\":\n        return {\"error\": \"Символ кода не найден\"}\n    target = {k: node[k] for k in (\"id\", \"label\", \"sf\", \"loc\")}\n    if node.get(\"ambiguous\") or node.get(\"match\") == \"substring\":\n        return {\"level\": \"unknown\", \"symbol\": target,"
+      },
+      {
+        "path": "grafit/insights.py",
+        "name": "dead_code",
+        "line": 84,
+        "source": "def dead_code(graph, limit: int, offset: int) -> dict:\n    \"\"\"Кандидаты без использования. Содержит/объявляет — не использование, рекурсия тоже.\"\"\"\n    if not 1 <= limit <= 200 or offset < 0:\n        return {\"error\": \"limit должен быть от 1 до 200, offset — неотрицательным\"}\n    rows = common.query_all(graph, \"MATCH (n:Entity) WHERE n.file_type = 'code' \"\n                            \"OPTIONAL MATCH (m:Entity)-[r:LINK]->(n) WHERE m.id <> n.id \"\n                            \"RETURN n.id, n.label, n.source_file, n.source_location, \""
+      },
+      {
+        "path": "grafit/insights.py",
+        "name": "history",
+        "line": 181,
+        "source": "def history(root: Path, file: str, limit: int) -> dict:\n    \"\"\"--full-diff ограничивает коммиты по пути, но не обрезает список соседних файлов.\"\"\"\n    if not 1 <= limit <= 100:\n        return {\"error\": \"limit должен быть от 1 до 100\"}\n    path = _safe_file(root, file)\n    if not path or path.is_dir() or Path(file).as_posix() != file:\n        return {\"error\": \"Нужен безопасный относительный путь к файлу проекта\"}\n    try:\n        raw = _git(root, \"log\", *_DIFF_FLAGS, \"--no-merges\", \"--no-notes\", \"--no-show-signature\","
+      },
+      {
+        "path": "grafit/nav.py",
+        "name": "resolve_node",
+        "line": 108,
+        "source": "def resolve_node(graph, symbol: str, limit: int = 40) -> dict | None:\n    \"\"\"Найти узел по имени, предпочитая ОПРЕДЕЛЕНИЕ: точное → не-фрагмент → не-тест → код.\n\n    Сравнение нормализованное ('.Foo()' == 'Foo()' == 'Foo'). Одноимённые reference-узлы\n    (per-file дубликаты, что graphify плодит на каждый файл-потребитель) и стабы НЕ считаются\n    равноправными кандидатами с определением: они штрафуются в ранжировании и не раздувают\n    n_candidates/ambiguous. Селекторы @id:<id>, путь:имя, путь:строка:имя фиксируют"
+      },
+      {
+        "path": "grafit/nav.py",
+        "name": "shortest_path",
+        "line": 231,
+        "source": "def shortest_path(graph, a_id: str, b_id: str, max_hops: int = 6):\n    \"\"\"Кратчайший направленный путь a→b или a←b. Возвращает (labels, rels) или None.\n\n    rels[i] = {\"rel\": <тип ребра>, \"bridge\": False} связывает labels[i]→labels[i+1].\n    FalkorDB: shortestPath только в WITH/RETURN и только направленный — пробуем оба\n    направления и берём короче.\n    \"\"\"\n    h = int(max_hops)\n    best = None\n    for arrow in (f\"-[:LINK*..{h}]->\", f\"<-[:LINK*..{h}]-\"):\n        sp = f\"shortestPath((a){arrow}(b))\"\n        rs = graph.query("
+      },
+      {
+        "path": "grafit/nav.py",
+        "name": "convention_links",
+        "line": 281,
+        "source": "def convention_links(graph, label: str, canonical: bool = False) -> list[dict]:\n    \"\"\"Существующие узлы, связанные с label по конвенции имён (точное имя, без LLM/graphify).\n\n    canonical=True сворачивает цель к ОПРЕДЕЛЕНИЮ: для display (impact/tests) `*Handler`\n    handles только каноническую `*Command`, не её reference-фрагменты в controller/validator.\n    Для bridging (поиск путей) остаётся False — там нужны file-scoped инстансы цели.\n    \"\"\"\n    cands = _conv_names(label)\n    if not cands:\n        return []\n    names = list({t for _, t in cands})"
+      },
+      {
+        "path": "grafit/nav.py",
+        "name": "render_tree",
+        "line": 357,
+        "source": "def render_tree(root_id, root_label, rows, max_lines: int = 40) -> list[str]:\n    children: dict = {}\n    for x in rows:\n        children.setdefault(x[\"parent\"], []).append(x)\n    lines = [f\"  {root_label}\"]\n\n    def walk(nid, depth):\n        for c in children.get(nid, []):\n            if len(lines) >= max_lines + 1:\n                return\n            mk, inf = _mark(c[\"rel\"])\n            lines.append(\"  \" * (depth + 1) + f\"{mk} {c['rel']} → {c['label']}{inf}\")\n            walk(c[\"id\"], depth + 1)\n\n    walk(root_id, 0)\n    return lines"
+      },
+      {
+        "path": "grafit/nav.py",
+        "name": "bridged_path",
+        "line": 569,
+        "source": "def bridged_path(graph, a: dict, b: dict, max_hops: int = 6):\n    \"\"\"Путь a→b; если прямого нет — мостит концы через convention-алиасы (impl_of/handled_by).\n\n    Закрывает кейсы, где ребро не извлечено или меняет направление:\n      Handler→IFoo, но Foo→implements→IFoo  → мост impl_of на конце-impl;\n      AuthController→LoginCommand, но Command→Handler ребра нет → мост handled_by на конце-handler.\n    Возвращает (path_labels|None, bridge_label|None). bridge_label — типы достроенных переходов.\n    \"\"\""
+      },
+      {
+        "path": "grafit/nav.py",
+        "name": "find_route",
+        "line": 721,
+        "source": "def find_route(graph, a: dict, b: dict, max_hops: int = 6):\n    \"\"\"Лучший путь a→b: прямой → одномостовой → составной (canonical fallback).\"\"\"\n    return bridged_path(graph, a, b, max_hops) or compose_path(graph, a, b, max_hops)"
+      },
+      {
+        "path": "grafit/refresh.py",
+        "name": "non_utf8_paths",
+        "line": 112,
+        "source": "def non_utf8_paths(root: Path, limit: int = 50) -> list[bytes]:\n    \"\"\"Пути (относительно root, байтами), чьё имя — невалидный UTF-8 (имя обрезано посреди\n    кириллической буквы: '\\\\udcd1' после декодирования). graphify на таком пути падает целиком\n    ('surrogates not allowed') и оставляет needs_update — bi, .scratch/…/out-q/*.json.\"\"\"\n    out = []\n    for dp, dns, fns in os.walk(bytes(root)):\n        dns[:] = [d for d in dns if d not in _WALK_SKIP]\n        for n in dns + fns:\n            try:\n                n.decode(\"utf-8\")"
+      },
+      {
+        "path": "grafit/refresh.py",
+        "name": "plan",
+        "line": 198,
+        "source": "def plan(name: str, root: Path, min_commits: int = 1) -> dict:\n    \"\"\"Нужно ли обновлять граф проекта и как: {stale, why, graphify, force, f}.\"\"\"\n    f = common.graph_freshness(name, root)\n    gj = root / \"graphify-out\" / \"graph.json\"\n    ign = ignore_changed(name, root)\n    meta = f.get(\"graph\", {})\n    upgrade = bool(meta) and meta.get(\"index_version\") != sources.INDEX_VERSION\n    stale = common.is_stale(f, min_commits) or ign or upgrade or f.get(\"reason\") == \"no_meta\"\n    code = f.get(\"code_changed\")\n    why = []\n    if f.get(\"reason\") == \"no_meta\":"
+      },
+      {
+        "path": "grafit/refresh.py",
+        "name": "refresh_project",
+        "line": 227,
+        "source": "def refresh_project(root: Path, *, min_commits: int = 1, after_hook: bool = False,\n                    skip_graphify: bool = False, dry_run: bool = False, wait_timeout: float = 660,\n                    index_kw: dict | None = None, graph: str | None = None) -> str:\n    \"\"\"Обновить граф одного проекта. after_hook — вызов из post-commit: graph.json пересобирает\n    graphify-хук, мы только ждём его и заливаем (сами graphify не запускаем — не гоняться).\"\"\"\n    root = common.project_root(root)\n    name = common.graph_name(graph, root)"
+      },
+      {
+        "path": "grafit/refresh.py",
+        "name": "watch_project",
+        "line": 275,
+        "source": "def watch_project(root: Path, *, debounce: float = 2, interval: float = 1,\n                  graph: str | None = None, index_kw: dict | None = None):\n    \"\"\"Явный foreground-watch. Новый хеш даже того же файла начинает паузу заново.\"\"\"\n    import math\n    if not (math.isfinite(interval) and interval > 0 and math.isfinite(debounce) and debounce >= 0):\n        raise ValueError(\"--interval должен быть > 0, --debounce ≥ 0 (секунды)\")\n    root = common.project_root(root)\n    name = common.graph_name(graph, root)\n    pending = None\n    while True:"
+      },
+      {
+        "path": "grafit/refresh.py",
+        "name": "hooks_dir",
+        "line": 384,
+        "source": "def hooks_dir(root: Path) -> Path:\n    \"\"\"Каталог хуков с учётом core.hooksPath (относительного — от корня worktree — и абсолютного).\"\"\"\n    out = subprocess.run([\"git\", \"-C\", str(root), \"rev-parse\", \"--git-path\", \"hooks\"],\n                         capture_output=True, text=True, check=True).stdout.strip()\n    p = Path(out)\n    return p if p.is_absolute() else (root / p)"
+      },
+      {
+        "path": "grafit/refresh.py",
+        "name": "strip_blocks",
+        "line": 396,
+        "source": "def strip_blocks(text: str) -> tuple[str, int]:\n    \"\"\"Убрать все grafit-блоки: размеченные (`#…grafit-hook-start` … `#…grafit-hook-end`, любые\n    варианты маркеров) и старый неразмеченный (`if command -v grafit …` … `fi` верхнего уровня\n    вместе с комментарием `# grafit…` над ним). Незакрытый блок — ValueError: не режем вслепую.\"\"\"\n    out, n, inside, legacy = [], 0, False, False\n    for ln in text.splitlines(keepends=True):\n        if legacy:\n            if re.match(r\"^fi\\s*$\", ln):\n                legacy = False\n            continue"
+      },
+      {
+        "path": "grafit/reports.py",
+        "name": "feedback_stats",
+        "line": 134,
+        "source": "def feedback_stats(name):\n    path = common.HOME / 'feedback.jsonl'\n    votes = {}\n    if path.is_file() and not path.is_symlink():\n        with path.open(encoding='utf-8') as f:\n            for line in f:\n                try:\n                    r = json.loads(line)\n                    if r['project'] == name:\n                        votes[r['query_hash'], r['node_id']] = r['useful']\n                except (ValueError, KeyError, TypeError):\n                    continue\n    return {'rated': len(votes), 'useful': sum(v is True for v in votes.values())}"
+      },
+      {
+        "path": "grafit/search.py",
+        "name": "_lexical",
+        "line": 50,
+        "source": "def _lexical(graph, query, cand):\n    \"\"\"Только токены, не сырой запрос с операторами RediSearch. Индекс необязателен.\"\"\"\n    if not query.lexical:\n        return []\n    from redis import ResponseError\n    params = {\"q\": \" | \".join(query.lexical), \"cand\": cand}\n    try:\n        rows = graph.query(_LEX_Q, params=params).result_set\n    except ResponseError:\n        return []  # старый граф без full-text: BM25 останется по векторному пулу\n    # Часто используемое имя в чужих телах может занять весь пул. Отдельная"
+      },
+      {
+        "path": "grafit/search.py",
+        "name": "match_quality",
+        "line": 121,
+        "source": "def match_quality(dist, bg=None) -> str:\n    \"\"\"strong | weak | none — насколько лучший результат похож на запрос (по дистанции).\n    bg — фон (медиана дистанций соседей): без отрыва от него совпадение не «сильное».\"\"\"\n    if dist is None:\n        return \"weak\"\n    if dist <= STRONG_DIST and (bg is None or bg - dist >= STRONG_GAP):\n        return \"strong\"\n    return \"weak\" if dist < NONE_DIST else \"none\""
+      },
+      {
+        "path": "grafit/search.py",
+        "name": "background",
+        "line": 156,
+        "source": "def background(dists) -> float | None:\n    \"\"\"Фон выдачи: медиана дистанций ближайших BG_POOL кандидатов (None — мало данных).\"\"\"\n    ds = sorted(d for d in dists if d is not None)[:BG_POOL]\n    if len(ds) < 10:\n        return None\n    m = len(ds) // 2\n    return ds[m] if len(ds) % 2 else (ds[m - 1] + ds[m]) / 2"
+      },
+      {
+        "path": "grafit/search.py",
+        "name": "search_ex",
+        "line": 170,
+        "source": "def search_ex(graph, qvec, question, k=8, cand=60, test_penalty=0.5,\n              drop_generic=True, reranker=None, hybrid=True, rrf_c=60, lex_weight=0.4,\n              kind=\"all\", dedupe=True, hide_fragments=True, collapse=True, _vcand=None) -> dict:\n    \"\"\"Поиск с фильтром по виду узлов, дедупом и скрытием reference-фрагментов.\n\n    Фильтр kind отсёк всё → честно пустой rows (+ filtered_out — сколько кандидатов было\n    до фильтра), а НЕ подмена неотфильтрованной выдачей. Дедуп: один узел на sf:loc (graphify"
+      },
+      {
+        "path": "grafit/search.py",
+        "name": "_collapse_contracts",
+        "line": 313,
+        "source": "def _collapse_contracts(graph, order, by_id, scores, evidence):\n    \"\"\"Интерфейс/база и реализация в одной выдаче — один результат: остаётся реализация (код,\n    который делает работу) на месте лучшего из двух; контракт — пометкой. Типы — по рёбрам\n    implements/inherits или конвенции IFoo↔Foo, члены — одноимённые с родственными владельцами.\"\"\"\n    from . import dupes\n    if len(order) < 2:\n        return order, {}\n    own = dupes.owners(graph, order)\n    typ = {nid: (own[nid] if nid in own else by_id[nid][1]) for nid in order"
+      },
+      {
+        "path": "grafit/search.py",
+        "name": "_prune",
+        "line": 353,
+        "source": "def _prune(graph, order, by_id, need, dedupe, hide_fragments, scores):\n    \"\"\"Оставить по одному узлу на sf:loc и выкинуть reference-фрагменты/стабы (символ упомянут\n    в чужом файле, но определён не тут) — их цитата ведёт не туда. Набирает до need узлов.\"\"\"\n    from . import nav\n    out, seen = [], {}\n    pos = 0\n    while pos < len(order) and len(out) < need:\n        chunk = order[pos:pos + max(need * 2, 20)]\n        pos += len(chunk)\n        relmap = nav._rel_map(graph, chunk) if hide_fragments else {}\n        for nid in chunk:"
+      },
+      {
+        "path": "grafit/sources.py",
+        "name": "capture",
+        "line": 113,
+        "source": "def capture(name: str, root: Path, patterns: list[str], *, meta: dict | None = None) -> Snapshot:\n    \"\"\"Снимать ДО graphify/эмбеддингов: более поздние сохранения увидит следующий refresh.\"\"\"\n    git = common.git_info(root) or {}\n    dirty = []\n    if git:\n        changed = common.changed_since(root, git[\"commit\"])\n        if changed is None:\n            raise RuntimeError(\"не удалось определить незакоммиченные файлы для снимка\")\n        # Включая удалённые: их восстановление может оставить git diff совершенно пустым."
+      },
+      {
+        "path": "grafit/sources.py",
+        "name": "delta",
+        "line": 136,
+        "source": "def delta(root: Path, patterns: list[str], baseline: dict, changed: list[str] | None) -> dict:\n    \"\"\"Проверять только diff + грязные при сборке. Без git — stat и хеш лишь при смене файла.\"\"\"\n    old = baseline[\"files\"]\n    if changed is None:\n        candidates = set(old)\n        candidates.update(_paths(root, (root / \".git\").exists()))\n    else:\n        candidates = set(changed)\n        candidates.update(baseline[\"dirty\"])\n    diff = {}\n    for rel in candidates:\n        if common.is_graph_code(rel, patterns):"
+      }
+    ],
+    "queries": [
+      {
+        "q": "Какая директория станет корнем проекта при запуске CLI из вложенного пакета?",
+        "expect": "grafit/common.py:project_root"
+      },
+      {
+        "q": "Два репозитория с похожими именами: как выбирается идентификатор графа по умолчанию?",
+        "expect": "grafit/common.py:graph_name"
+      },
+      {
+        "q": "После первой индексации нужно связать путь на диске с именем проекта в реестре.",
+        "expect": "grafit/common.py:register"
+      },
+      {
+        "q": "Не хочу получить обрезанный JSON метаданных при аварийном завершении записи.",
+        "expect": "grafit/common.py:atomic_json"
+      },
+      {
+        "q": "What limits the number of simultaneous index builds across different projects?",
+        "expect": "grafit/common.py:acquire_load_lock"
+      },
+      {
+        "q": "Пока идёт загрузка, пришло ещё одно изменение. Где сохраняется сигнал о повторном проходе?",
+        "expect": "grafit/common.py:request_rerun"
+      },
+      {
+        "q": "Как обрабатываются пустые строки и комментарии в списке исключений?",
+        "expect": "grafit/common.py:parse_ignore_line"
+      },
+      {
+        "q": "Где берётся отпечаток правил игнорирования для сравнения со старым индексом?",
+        "expect": "grafit/common.py:ignore_sha"
+      },
+      {
+        "q": "Как отличить устаревший граф от случая, когда сведения о состоянии Git недоступны?",
+        "expect": "grafit/common.py:graph_freshness"
+      },
+      {
+        "q": "Где выбирается между HTTP-сервисом векторов и локальным fastembed?",
+        "expect": "grafit/common.py:make_embedder"
+      },
+      {
+        "q": "Как прочитать результат Cypher, не уткнувшись в ограничение на размер одной страницы?",
+        "expect": "grafit/common.py:query_all"
+      },
+      {
+        "q": "Какие имена файлов нельзя передавать в модель из-за риска раскрыть секреты?",
+        "expect": "grafit/common.py:is_sensitive"
+      },
+      {
+        "q": "Не дать относительному пути из узла выйти за пределы рабочей копии через symlink.",
+        "expect": "grafit/common.py:source_path"
+      },
+      {
+        "q": "В каком месте к объявлению подтягивается комментарий, стоящий перед ним?",
+        "expect": "grafit/common.py:read_leading_comments"
+      },
+      {
+        "q": "Удалить из текста управляющие символы до отправки в базу.",
+        "expect": "grafit/common.py:strip_control"
+      },
+      {
+        "q": "Найди пакетное чтение уже вычисленных эмбеддингов из Redis.",
+        "expect": "grafit/common.py:emb_cache_get"
+      },
+      {
+        "q": "По каким шаблонам имён отличить тесты C# и *.spec.ts от продуктового кода?",
+        "expect": "grafit/common.py:is_test_path"
+      },
+      {
+        "q": "Откуда в поисковом документе появляются подписи кнопок из JSX?",
+        "expect": "grafit/common.py:extract_ui_text"
+      },
+      {
+        "q": "Какой порядок у имени, фрагмента исходника и пути при формировании текста для индекса?",
+        "expect": "grafit/common.py:node_texts"
+      },
+      {
+        "q": "Which line numbers of the new version are affected by a unified diff?",
+        "expect": "grafit/decls.py:changed_lines"
+      },
+      {
+        "q": "Как не считать модификацию тела старой функции созданием нового символа?",
+        "expect": "grafit/decls.py:new_names"
+      },
+      {
+        "q": "Где фрагмент кода разбивается на последовательности токенов для сравнения копий?",
+        "expect": "grafit/dupes.py:shingles"
+      },
+      {
+        "q": "Нужна мера сходства двух наборов по доле пересечения в объединении.",
+        "expect": "grafit/dupes.py:jaccard"
+      },
+      {
+        "q": "Если A похож на B, а B на C, как они собираются в группы дубликатов?",
+        "expect": "grafit/dupes.py:cluster_pairs"
+      },
+      {
+        "q": "Как ограничить поиск аналогами из тестов, если исходная функция сама тестовая?",
+        "expect": "grafit/dupes.py:auto_kind"
+      },
+      {
+        "q": "Получить тело ещё не проиндексированной функции прямо из рабочей копии.",
+        "expect": "grafit/dupes.py:worktree_text"
+      },
+      {
+        "q": "Что отделяет уверенные совпадения от подсказок сразу за порогом расстояния?",
+        "expect": "grafit/dupes.py:split_near"
+      },
+      {
+        "q": "При импорте нужно убрать рёбра, ведущие к исключённым узлам.",
+        "expect": "grafit/index.py:drop_ignored"
+      },
+      {
+        "q": "Как запускается построение входного JSON, если graphify ещё не выполнялся?",
+        "expect": "grafit/index.py:ensure_graph_json"
+      },
+      {
+        "q": "Где оценивается опасность изменения API с учётом числа потребителей и покрытия тестами?",
+        "expect": "grafit/insights.py:risk"
+      },
+      {
+        "q": "Which files tend to change in the same commits as the selected module?",
+        "expect": "grafit/insights.py:history"
+      },
+      {
+        "q": "Ищу кандидатов на удаление, у которых не видно потребителей в графе.",
+        "expect": "grafit/insights.py:dead_code"
+      },
+      {
+        "q": "Найти минимальную цепочку рёбер от обработчика до хранилища.",
+        "expect": "grafit/nav.py:shortest_path"
+      },
+      {
+        "q": "Как разрешить неоднозначное имя метода, если вызывающий передал ещё и путь к файлу?",
+        "expect": "grafit/nav.py:resolve_node"
+      },
+      {
+        "q": "Как связать реализацию с тестами по названию, если прямых вызовов нет?",
+        "expect": "grafit/nav.py:convention_links"
+      },
+      {
+        "q": "Как выводятся отступы и уровни в текстовом дереве зависимостей?",
+        "expect": "grafit/nav.py:render_tree"
+      },
+      {
+        "q": "Найди диагностику путей, имена которых не получается декодировать в UTF-8.",
+        "expect": "grafit/refresh.py:non_utf8_paths"
+      },
+      {
+        "q": "При каких условиях фоновый процесс решает пропустить переиндексацию?",
+        "expect": "grafit/refresh.py:plan"
+      },
+      {
+        "q": "Как отслеживаются новые локальные изменения проекта между коммитами?",
+        "expect": "grafit/refresh.py:watch_project"
+      },
+      {
+        "q": "Куда будут установлены git-хуки, если в репозитории переопределён core.hooksPath?",
+        "expect": "grafit/refresh.py:hooks_dir"
+      },
+      {
+        "q": "Удалить только вставку Grafit из существующего пользовательского хука.",
+        "expect": "grafit/refresh.py:strip_blocks"
+      },
+      {
+        "q": "Где подсчитываются полезные ответы с учётом повторных голосов по одному запросу?",
+        "expect": "grafit/reports.py:feedback_stats"
+      },
+      {
+        "q": "Где собирается запрос к full-text индексу по токенам и имени символа?",
+        "expect": "grafit/search.py:_lexical"
+      },
+      {
+        "q": "Почему маленькой косинусной дистанции иногда недостаточно для сильного совпадения?",
+        "expect": "grafit/search.py:match_quality"
+      },
+      {
+        "q": "Чем измеряется типичная дистанция соседей для оценки отрыва лидера?",
+        "expect": "grafit/search.py:background"
+      },
+      {
+        "q": "Спрятать одноимённый интерфейс, если среди результатов есть реализация.",
+        "expect": "grafit/search.py:_collapse_contracts"
+      },
+      {
+        "q": "Как исключить узел-упоминание и не показывать несколько результатов с одной строки исходника?",
+        "expect": "grafit/search.py:_prune"
+      },
+      {
+        "q": "Какие файлы появились, изменились или исчезли между снимками проекта?",
+        "expect": "grafit/sources.py:delta"
+      },
+      {
+        "q": "Где можно очистить графы проектов, которых больше нет на диске?",
+        "expect": "grafit/cleanup.py:cleanup_stale"
+      },
+      {
+        "q": "Как метрика качества учитывает ожидаемое имя, спрятанное в свёрнутых копиях?",
+        "expect": "grafit/bench.py:first_rank"
+      }
+    ]
+  },
+  "date-fns": {
+    "language": "TypeScript",
+    "repo": "https://github.com/date-fns/date-fns",
+    "revision": "v4.1.0",
+    "license": "MIT License\n\nCopyright (c) 2021 Sasha Koss and Lesha Koss https://kossnocorp.mit-license.org\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.",
+    "files": {
+      "src/addBusinessDays/index.ts": "56774e3f058d4588d9836da1dadf10ceddabd3424bc1fa44e9f91141f67d1e7f",
+      "src/addMonths/index.ts": "7cfcdc6643eb41bee8eac24c5b1babf6ecac73e04e83f8c7cdbb65d60194a44e",
+      "src/addISOWeekYears/index.ts": "cb05ba002bbae35aeaa2ab12c6597b1ed8d821e4c5691d2edaae137238d80b40",
+      "src/areIntervalsOverlapping/index.ts": "8c7c5e09fa795dc79aabd6624162acd7a7db498574d3afc3d1e42f60d6a7e472",
+      "src/clamp/index.ts": "10476be7368df2c89b659c92f5af23a467f72ba7d223b04d014b1af7438b9034",
+      "src/closestIndexTo/index.ts": "4d732bb2543d68fc83135ab639acfbf808f86d433689ef8c337b688494e5878b",
+      "src/compareDesc/index.ts": "28ec12e1fc6da9292e356a7b869028a6c5f7271d56f4093cddd7c341232f1481",
+      "src/constructFrom/index.ts": "09473b99a0b54be9f14f28ab9a37d15c3d2bf94069fafc900eb760db4478b403",
+      "src/differenceInBusinessDays/index.ts": "c30dee874a013bb2f27c90634494c0f4fc26944166e20b74883d772017e489a4",
+      "src/differenceInCalendarDays/index.ts": "dd348623e79a2d853d97a1e3a0e76d50f8132a9708a1fd92fbf01efdbbd6b8c1",
+      "src/differenceInMonths/index.ts": "d99cfee43926f6f55e4d4099d664586a1a0a14062283609ea2790e59e3c8b252",
+      "src/eachDayOfInterval/index.ts": "9a9263c315abd55c6b9aaa4562338343369fd967e93505a1258280eaf5ccb27f",
+      "src/eachWeekendOfMonth/index.ts": "f5cb55354bef38d69621dbac59235ad131d0331c5a5e1197fe117954ee796130",
+      "src/endOfDay/index.ts": "cd433ff3e369899bf122ebc2385e4a5a9083a5afb7c091945abec50b38007efc",
+      "src/endOfQuarter/index.ts": "01191817a3d399a9ced8e8355c18e2a56f5a9a710d02b4809063d52f1aa782ee",
+      "src/format/index.ts": "1ed1983b9f0f1daae751c53f065872075709b3e255186616319c808d9886efdf",
+      "src/formatDistanceStrict/index.ts": "a0d153e26713e73c52e1df21217483049dd374fb5a909ee633e5f425efe962d0",
+      "src/formatDuration/index.ts": "899c151007cc578108ad2807ebf4e2ed2b29cf72bb04076a44dfcc6ea4e4fbc5",
+      "src/formatISO9075/index.ts": "72180803ce9708be2885278c1ff7599ea86c5652c7d6f133d5c4cd83bf84174d",
+      "src/formatISODuration/index.ts": "03293430a54e4b821f08cec75161daeb210d936547b2d92a0161e784a7bb11af",
+      "src/formatRFC3339/index.ts": "c105dd4a37612ce457e2bf82cb170ae94022311a7f615b950705aaf2b109dd18",
+      "src/formatRFC7231/index.ts": "76d87a72f421d5f9660734fc35f8a88dc71567493a1c4bdf4f7eb88e5411feb0",
+      "src/formatRelative/index.ts": "72a6ba276096c9443e1d6228327d39629cc836f19ad375f89ae74e1f705a759d",
+      "src/fromUnixTime/index.ts": "de7cbb24dfed9c70dccbeef9225572699ff4e7b7be02db268c1dd17665b5a4bb",
+      "src/getDayOfYear/index.ts": "7bcf7d6f9d5cb5b096c77a455282211d993c43c641e9488bf310a10f205f2947",
+      "src/getDaysInMonth/index.ts": "16e201adbfb43069512b6251c00aee2f057f7d1410c77813853e2e5e5e10eddf",
+      "src/getISOWeek/index.ts": "c5872c9dcd9569d37780d33d4438dd4b81527cfb337fe2e11380f30d316c8a4c",
+      "src/getISOWeekYear/index.ts": "42653a6359e5b1a842d0338692366ecd3e3ae4f39263323bf450008d26b2da32",
+      "src/getOverlappingDaysInIntervals/index.ts": "9802483aeef71c3d3188d4663c837870ac13ff73fc575e5ef61d90ea109cb0d0",
+      "src/getWeeksInMonth/index.ts": "ca1a3dc27ead801b9e4e503137a91d0591b8f1a85ad7cdbd6fbe865c367a0692",
+      "src/interval/index.ts": "c43cacba481a17324c4a736c6738eb7e40c6451f0b22e963f7bb0c006366e05c",
+      "src/intervalToDuration/index.ts": "d0c18864fc5c46994f4e3b3b77b7745595b785282b22a58c8368acb72b884bd0",
+      "src/intlFormatDistance/index.ts": "7cdfc761431a74e905ac4d28c7cc556d03a3a343753c91a9fa232bcc14500664",
+      "src/isExists/index.ts": "8e5dc4ab5ace74f13244d9abc9f586e618a9565a1660d3b781db6ed9a3e4afec",
+      "src/isLeapYear/index.ts": "7114290f5c4c8b784479a68999cd35eb1a07e5fc67e75aa78c418d32da88d9de",
+      "src/isMatch/index.ts": "bd57548bd3967f1b42dad83254f6eca0c9cf099e9340e66c25c410172d151dff",
+      "src/isSameISOWeek/index.ts": "a38b4efaa44162a2b876f2075f6726c6430f6fb963ac86ba1a6ce563f089c12d",
+      "src/isValid/index.ts": "3664a0163e13e71a14d631684ca79b2698c1cc3857016116462e96a8ec99c741",
+      "src/isWithinInterval/index.ts": "317a4804c59dc8ffc112e3d640ed139f1b5b8725854ae39f165519d5977729c0",
+      "src/lightFormat/index.ts": "69ac672fc8d505170b0f656558b1aa256e16b1e9bf759874a8c346d60dc1bf79",
+      "src/nextDay/index.ts": "a1eafde50625e418c8eafd50beb083b1f98ce7c4c8b8efc18d9bbcf6f8c1eb5a",
+      "src/parse/index.ts": "0e8fd43c3daf0f05c20f2faf24c76bb08fb7a19d8bc8f5558f49bd1a42f68ac8",
+      "src/parseISO/index.ts": "b20371e2bb654645b2ea49a84bbd86368488603945195da476baf257ff06c85e",
+      "src/parseJSON/index.ts": "a6a91cbfeeb926b30fb62d24e3ce7847845f068c6595afad595eace9825d143a",
+      "src/roundToNearestMinutes/index.ts": "f021fa22b32855495d9e2bcc886493e9ab15d3418b7d48faba2151f6fcb5073b",
+      "src/setDefaultOptions/index.ts": "5dbe47060f933d91a8bb645572cfaca44af07a6695d54cf92a17608c63318397",
+      "src/setDayOfYear/index.ts": "879df602530243df40f2835cdba0dcacb48df6bb623ecb6143fd22e110cb51df",
+      "src/startOfISOWeekYear/index.ts": "f749bd598de402c3751e00ff81617b9e3f562db3bec327f9c4db93f8946804b8",
+      "src/startOfWeek/index.ts": "530d07ad7470aaae2dce95f5c254b56314ade46d4dd179e9c877b28a9206ab08",
+      "src/transpose/index.ts": "f53087e0904fb38d013f955f946dde922304525e11ed8fe5152745f5d11df1f0",
+      "src/addDays/index.ts": "7c6124b445261ef300f76102aee29c243903c300f6c5e83cdf5184d742d5cbc8",
+      "src/addYears/index.ts": "5fb87deee8cd3ed3c388fd5998a752e4badd6e67e70f857261cd34703eb2a1df",
+      "src/closestTo/index.ts": "09d5ec8afe8dc7809c47104edacfcf5586bc402da1d772bd91c476d0d934c905",
+      "src/differenceInDays/index.ts": "964543fa59ad2cbb36dd6e3658ac6cfbf3f7cbd8bc351d0527d4a54db29f2c15",
+      "src/differenceInCalendarMonths/index.ts": "1fa7610471fab046054191b374e6c5ef3b5a9e14fc062ad9a51a702e8043bed3",
+      "src/endOfMonth/index.ts": "e87123ea85d135f794be292e9b3bd70e766d8b850f761db82f1a49913a0d0101",
+      "src/formatISO/index.ts": "1d83bde5b89896e699262e674e5f6241064228193d84f914c711276f72320994",
+      "src/isDate/index.ts": "92aff976a01df842096150dab13c6a774b6de774acf7110852f29ad70e82962a",
+      "src/setMonth/index.ts": "1678acfa7a69af3617bb34aa28a3aeb09677093a26a8c257a81c1c28653a3827",
+      "src/getWeek/index.ts": "72a8c702bede16e90edb2f33ed337c525de4559050b741b2d1cc4a79bbf9661c"
+    },
+    "definitions": [
+      {
+        "path": "src/addBusinessDays/index.ts",
+        "name": "addBusinessDays",
+        "line": 36,
+        "source": "export function addBusinessDays<\n  DateType extends Date,\n  ResultDate extends Date = DateType,\n>(\n  date: DateArg<DateType>,\n  amount: number,\n  options?: AddBusinessDaysOptions<ResultDate> | undefined,\n): ResultDate {\n  const _date = toDate(date, options?.in);\n  const startedOnWeekend = isWeekend(_date, options);\n\n  if (isNaN(amount)) return constructFrom(options?.in, NaN);\n\n  const hours = _date.getHours();\n  const sign = amount < 0 ? -1 : 1;\n  const fullWeeks = Math.trunc(amount / 5);\n\n  _date.setDate(_date.getDate() + fullWeeks * 7);\n"
+      },
+      {
+        "path": "src/addDays/index.ts",
+        "name": "addDays",
+        "line": 33,
+        "source": "export function addDays<\n  DateType extends Date,\n  ResultDate extends Date = DateType,\n>(\n  date: DateArg<DateType>,\n  amount: number,\n  options?: AddDaysOptions<ResultDate> | undefined,\n): ResultDate {\n  const _date = toDate(date, options?.in);\n  if (isNaN(amount)) return constructFrom(options?.in || date, NaN);\n\n  // If 0 days, no-op to avoid changing times in the hour before end of DST\n  if (!amount) return _date;\n\n  _date.setDate(_date.getDate() + amount);\n  return _date;\n}"
+      },
+      {
+        "path": "src/addISOWeekYears/index.ts",
+        "name": "addISOWeekYears",
+        "line": 34,
+        "source": "export function addISOWeekYears<\n  DateType extends Date,\n  ResultDate extends Date = DateType,\n>(\n  date: DateArg<DateType>,\n  amount: number,\n  options?: AddISOWeekYearsOptions<ResultDate> | undefined,\n): ResultDate {\n  return setISOWeekYear(date, getISOWeekYear(date, options) + amount, options);\n}"
+      },
+      {
+        "path": "src/addMonths/index.ts",
+        "name": "addMonths",
+        "line": 37,
+        "source": "export function addMonths<\n  DateType extends Date,\n  ResultDate extends Date = DateType,\n>(\n  date: DateArg<DateType>,\n  amount: number,\n  options?: AddMonthsOptions<ResultDate> | undefined,\n): ResultDate {\n  const _date = toDate(date, options?.in);\n  if (isNaN(amount)) return constructFrom(options?.in || date, NaN);\n  if (!amount) {\n    // If 0 months, no-op to avoid changing times in the hour before end of DST\n    return _date;\n  }\n  const dayOfMonth = _date.getDate();\n\n  // The JS Date object supports date math by accepting out-of-bounds values for"
+      },
+      {
+        "path": "src/addYears/index.ts",
+        "name": "addYears",
+        "line": 32,
+        "source": "export function addYears<\n  DateType extends Date,\n  ResultDate extends Date = DateType,\n>(\n  date: DateArg<DateType>,\n  amount: number,\n  options?: AddYearsOptions<ResultDate> | undefined,\n): ResultDate {\n  return addMonths(date, amount * 12, options);\n}"
+      },
+      {
+        "path": "src/areIntervalsOverlapping/index.ts",
+        "name": "areIntervalsOverlapping",
+        "line": 59,
+        "source": "export function areIntervalsOverlapping(\n  intervalLeft: Interval,\n  intervalRight: Interval,\n  options?: AreIntervalsOverlappingOptions,\n): boolean {\n  const [leftStartTime, leftEndTime] = [\n    +toDate(intervalLeft.start, options?.in),\n    +toDate(intervalLeft.end, options?.in),\n  ].sort((a, b) => a - b);\n  const [rightStartTime, rightEndTime] = [\n    +toDate(intervalRight.start, options?.in),\n    +toDate(intervalRight.end, options?.in),\n  ].sort((a, b) => a - b);\n\n  if (options?.inclusive)"
+      },
+      {
+        "path": "src/clamp/index.ts",
+        "name": "clamp",
+        "line": 64,
+        "source": "export function clamp<\n  DateType extends DateArg<Date>,\n  IntervalType extends Interval,\n  Options extends ClampOptions | undefined = undefined,\n>(\n  date: DateType,\n  interval: IntervalType,\n  options?: Options,\n): ClampResult<DateType, IntervalType, Options> {\n  const [date_, start, end] = normalizeDates(\n    options?.in,\n    date,\n    interval.start,\n    interval.end,\n  );\n\n  return min([max([date_, start], options), end], options) as ClampResult<\n    DateType,\n    IntervalType,\n    Options\n  >;\n}"
+      },
+      {
+        "path": "src/closestIndexTo/index.ts",
+        "name": "closestIndexTo",
+        "line": 28,
+        "source": "export function closestIndexTo(\n  dateToCompare: DateArg<Date> & {},\n  dates: Array<DateArg<Date> & {}>,\n): number | undefined {\n  // [TODO] It would be better to return -1 here rather than undefined, as this\n  // is how JS behaves, but it would be a breaking change, so we need\n  // to consider it for v4.\n  const timeToCompare = +toDate(dateToCompare);\n\n  if (isNaN(timeToCompare)) return NaN;\n\n  let result: number | undefined;\n  let minDistance: number;\n  dates.forEach((date, index) => {\n    const date_ = toDate(date);\n\n    if (isNaN(+date_)) {"
+      },
+      {
+        "path": "src/closestTo/index.ts",
+        "name": "closestTo",
+        "line": 57,
+        "source": "export function closestTo<\n  DateToCompare extends DateArg<Date>,\n  DatesType extends DateArg<Date>[],\n  Options extends ClosestToOptions | undefined = undefined,\n>(\n  dateToCompare: DateToCompare,\n  dates: DatesType,\n  options?: Options | undefined,\n): ClosestToResult<DateToCompare, DatesType, Options> | undefined {\n  const [dateToCompare_, ...dates_] = normalizeDates(\n    options?.in,\n    dateToCompare,\n    ...dates,\n  );\n\n  const index = closestIndexTo(dateToCompare_, dates_);\n\n  if (typeof index === \"number\" && isNaN(index))"
+      },
+      {
+        "path": "src/compareDesc/index.ts",
+        "name": "compareDesc",
+        "line": 36,
+        "source": "export function compareDesc(\n  dateLeft: DateArg<Date> & {},\n  dateRight: DateArg<Date> & {},\n): number {\n  const diff = +toDate(dateLeft) - +toDate(dateRight);\n\n  if (diff > 0) return -1;\n  else if (diff < 0) return 1;\n\n  // Return 0 if diff is 0; return NaN if diff is NaN\n  return diff;\n}"
+      },
+      {
+        "path": "src/constructFrom/index.ts",
+        "name": "constructFrom",
+        "line": 44,
+        "source": "export function constructFrom<\n  DateType extends Date | ConstructableDate,\n  ResultDate extends Date = DateType,\n>(\n  date: DateArg<DateType> | ContextFn<ResultDate> | undefined,\n  value: DateArg<Date> & {},\n): ResultDate {\n  if (typeof date === \"function\") return date(value);\n\n  if (date && typeof date === \"object\" && constructFromSymbol in date)\n    return date[constructFromSymbol](value);\n\n  if (date instanceof Date)\n    return new (date.constructor as GenericDateConstructor<ResultDate>)(value);\n\n  return new Date(value) as ResultDate;\n}"
+      },
+      {
+        "path": "src/differenceInBusinessDays/index.ts",
+        "name": "differenceInBusinessDays",
+        "line": 64,
+        "source": "export function differenceInBusinessDays(\n  laterDate: DateArg<Date> & {},\n  earlierDate: DateArg<Date> & {},\n  options?: DifferenceInBusinessDaysOptions | undefined,\n): number {\n  const [laterDate_, earlierDate_] = normalizeDates(\n    options?.in,\n    laterDate,\n    earlierDate,\n  );\n\n  if (!isValid(laterDate_) || !isValid(earlierDate_)) return NaN;\n\n  const diff = differenceInCalendarDays(laterDate_, earlierDate_);\n  const sign = diff < 0 ? -1 : 1;\n  const weeks = Math.trunc(diff / 7);\n\n  let result = weeks * 5;"
+      },
+      {
+        "path": "src/differenceInCalendarDays/index.ts",
+        "name": "differenceInCalendarDays",
+        "line": 43,
+        "source": "export function differenceInCalendarDays(\n  laterDate: DateArg<Date> & {},\n  earlierDate: DateArg<Date> & {},\n  options?: DifferenceInCalendarDaysOptions | undefined,\n): number {\n  const [laterDate_, earlierDate_] = normalizeDates(\n    options?.in,\n    laterDate,\n    earlierDate,\n  );\n\n  const laterStartOfDay = startOfDay(laterDate_);\n  const earlierStartOfDay = startOfDay(earlierDate_);\n\n  const laterTimestamp =\n    +laterStartOfDay - getTimezoneOffsetInMilliseconds(laterStartOfDay);\n  const earlierTimestamp ="
+      },
+      {
+        "path": "src/differenceInCalendarMonths/index.ts",
+        "name": "differenceInCalendarMonths",
+        "line": 32,
+        "source": "export function differenceInCalendarMonths(\n  laterDate: DateArg<Date> & {},\n  earlierDate: DateArg<Date> & {},\n  options?: DifferenceInCalendarMonthsOptions | undefined,\n): number {\n  const [laterDate_, earlierDate_] = normalizeDates(\n    options?.in,\n    laterDate,\n    earlierDate,\n  );\n\n  const yearsDiff = laterDate_.getFullYear() - earlierDate_.getFullYear();\n  const monthsDiff = laterDate_.getMonth() - earlierDate_.getMonth();\n\n  return yearsDiff * 12 + monthsDiff;\n}"
+      },
+      {
+        "path": "src/differenceInDays/index.ts",
+        "name": "differenceInDays",
+        "line": 63,
+        "source": "export function differenceInDays(\n  laterDate: DateArg<Date> & {},\n  earlierDate: DateArg<Date> & {},\n  options?: DifferenceInDaysOptions | undefined,\n): number {\n  const [laterDate_, earlierDate_] = normalizeDates(\n    options?.in,\n    laterDate,\n    earlierDate,\n  );\n\n  const sign = compareLocalAsc(laterDate_, earlierDate_);\n  const difference = Math.abs(\n    differenceInCalendarDays(laterDate_, earlierDate_),\n  );\n\n  laterDate_.setDate(laterDate_.getDate() - sign * difference);\n"
+      },
+      {
+        "path": "src/differenceInMonths/index.ts",
+        "name": "differenceInMonths",
+        "line": 28,
+        "source": "export function differenceInMonths(\n  laterDate: DateArg<Date> & {},\n  earlierDate: DateArg<Date> & {},\n  options?: DifferenceInMonthsOptions | undefined,\n): number {\n  const [laterDate_, workingLaterDate, earlierDate_] = normalizeDates(\n    options?.in,\n    laterDate,\n    laterDate,\n    earlierDate,\n  );\n\n  const sign = compareAsc(workingLaterDate, earlierDate_);\n  const difference = Math.abs(\n    differenceInCalendarMonths(workingLaterDate, earlierDate_),\n  );\n\n  if (difference < 1) return 0;\n"
+      },
+      {
+        "path": "src/eachDayOfInterval/index.ts",
+        "name": "eachDayOfInterval",
+        "line": 61,
+        "source": "export function eachDayOfInterval<\n  IntervalType extends Interval,\n  Options extends EachDayOfIntervalOptions | undefined = undefined,\n>(\n  interval: IntervalType,\n  options?: Options,\n): EachDayOfIntervalResult<IntervalType, Options> {\n  const { start, end } = normalizeInterval(options?.in, interval);\n\n  let reversed = +start > +end;\n  const endTime = reversed ? +start : +end;\n  const date = reversed ? end : start;\n  date.setHours(0, 0, 0, 0);\n\n  let step = options?.step ?? 1;\n  if (!step) return [];\n  if (step < 0) {\n    step = -step;"
+      },
+      {
+        "path": "src/eachWeekendOfMonth/index.ts",
+        "name": "eachWeekendOfMonth",
+        "line": 42,
+        "source": "export function eachWeekendOfMonth<\n  DateType extends Date,\n  ResultDate extends Date = DateType,\n>(\n  date: DateArg<DateType>,\n  options?: EachWeekendOfMonthOptions<ResultDate>,\n): ResultDate[] {\n  const start = startOfMonth(date, options);\n  const end = endOfMonth(date, options);\n  return eachWeekendOfInterval({ start, end }, options);\n}"
+      },
+      {
+        "path": "src/endOfDay/index.ts",
+        "name": "endOfDay",
+        "line": 32,
+        "source": "export function endOfDay<\n  DateType extends Date,\n  ResultDate extends Date = DateType,\n>(\n  date: DateArg<DateType>,\n  options?: EndOfDayOptions<ResultDate> | undefined,\n): ResultDate {\n  const _date = toDate(date, options?.in);\n  _date.setHours(23, 59, 59, 999);\n  return _date;\n}"
+      },
+      {
+        "path": "src/endOfMonth/index.ts",
+        "name": "endOfMonth",
+        "line": 32,
+        "source": "export function endOfMonth<\n  DateType extends Date,\n  ResultDate extends Date = DateType,\n>(\n  date: DateArg<DateType>,\n  options?: EndOfMonthOptions<ResultDate> | undefined,\n): ResultDate {\n  const _date = toDate(date, options?.in);\n  const month = _date.getMonth();\n  _date.setFullYear(_date.getFullYear(), month + 1, 0);\n  _date.setHours(23, 59, 59, 999);\n  return _date;\n}"
+      },
+      {
+        "path": "src/endOfQuarter/index.ts",
+        "name": "endOfQuarter",
+        "line": 32,
+        "source": "export function endOfQuarter<\n  DateType extends Date,\n  ResultDate extends Date = DateType,\n>(\n  date: DateArg<DateType>,\n  options?: EndOfQuarterOptions<ResultDate> | undefined,\n): ResultDate {\n  const _date = toDate(date, options?.in);\n  const currentMonth = _date.getMonth();\n  const month = currentMonth - (currentMonth % 3) + 3;\n  _date.setMonth(month, 0);\n  _date.setHours(23, 59, 59, 999);\n  return _date;\n}"
+      },
+      {
+        "path": "src/format/index.ts",
+        "name": "format",
+        "line": 345,
+        "source": "export function format(\n  date: DateArg<Date> & {},\n  formatStr: string,\n  options?: FormatOptions,\n): string {\n  const defaultOptions = getDefaultOptions();\n  const locale = options?.locale ?? defaultOptions.locale ?? defaultLocale;\n\n  const firstWeekContainsDate =\n    options?.firstWeekContainsDate ??\n    options?.locale?.options?.firstWeekContainsDate ??\n    defaultOptions.firstWeekContainsDate ??\n    defaultOptions.locale?.options?.firstWeekContainsDate ??\n    1;\n\n  const weekStartsOn =\n    options?.weekStartsOn ??"
+      },
+      {
+        "path": "src/formatDistanceStrict/index.ts",
+        "name": "formatDistanceStrict",
+        "line": 122,
+        "source": "export function formatDistanceStrict(\n  laterDate: DateArg<Date> & {},\n  earlierDate: DateArg<Date> & {},\n  options?: FormatDistanceStrictOptions,\n): string {\n  const defaultOptions = getDefaultOptions();\n  const locale = options?.locale ?? defaultOptions.locale ?? defaultLocale;\n\n  const comparison = compareAsc(laterDate, earlierDate);\n\n  if (isNaN(comparison)) {\n    throw new RangeError(\"Invalid time value\");\n  }\n\n  const localizeOptions = Object.assign({}, options, {\n    addSuffix: options?.addSuffix,\n    comparison: comparison as -1 | 0 | 1,\n  });\n"
+      },
+      {
+        "path": "src/formatDuration/index.ts",
+        "name": "formatDuration",
+        "line": 87,
+        "source": "export function formatDuration(\n  duration: Duration,\n  options?: FormatDurationOptions,\n): string {\n  const defaultOptions = getDefaultOptions();\n  const locale = options?.locale ?? defaultOptions.locale ?? defaultLocale;\n  const format = options?.format ?? defaultFormat;\n  const zero = options?.zero ?? false;\n  const delimiter = options?.delimiter ?? \" \";\n\n  if (!locale.formatDistance) {\n    return \"\";\n  }\n\n  const result = format\n    .reduce((acc, unit) => {\n      const token = `x${unit.replace(/(^.)/, (m) =>\n        m.toUpperCase(),"
+      },
+      {
+        "path": "src/formatISO/index.ts",
+        "name": "formatISO",
+        "line": 47,
+        "source": "export function formatISO(\n  date: DateArg<Date> & {},\n  options?: FormatISOOptions,\n): string {\n  const date_ = toDate(date, options?.in);\n\n  if (isNaN(+date_)) {\n    throw new RangeError(\"Invalid time value\");\n  }\n\n  const format = options?.format ?? \"extended\";\n  const representation = options?.representation ?? \"complete\";\n\n  let result = \"\";\n  let tzOffset = \"\";\n\n  const dateDelimiter = format === \"extended\" ? \"-\" : \"\";\n  const timeDelimiter = format === \"extended\" ? \":\" : \"\";\n\n  // Representation is either 'date' or 'complete'"
+      },
+      {
+        "path": "src/formatISO9075/index.ts",
+        "name": "formatISO9075",
+        "line": 48,
+        "source": "export function formatISO9075(\n  date: DateArg<Date> & {},\n  options?: FormatISO9075Options,\n): string {\n  const date_ = toDate(date, options?.in);\n\n  if (!isValid(date_)) {\n    throw new RangeError(\"Invalid time value\");\n  }\n\n  const format = options?.format ?? \"extended\";\n  const representation = options?.representation ?? \"complete\";\n\n  let result = \"\";\n\n  const dateDelimiter = format === \"extended\" ? \"-\" : \"\";\n  const timeDelimiter = format === \"extended\" ? \":\" : \"\";\n\n  // Representation is either 'date' or 'complete'"
+      },
+      {
+        "path": "src/formatISODuration/index.ts",
+        "name": "formatISODuration",
+        "line": 27,
+        "source": "export function formatISODuration(duration: Duration): string {\n  const {\n    years = 0,\n    months = 0,\n    days = 0,\n    hours = 0,\n    minutes = 0,\n    seconds = 0,\n  } = duration;\n\n  return `P${years}Y${months}M${days}DT${hours}H${minutes}M${seconds}S`;\n}"
+      },
+      {
+        "path": "src/formatRFC3339/index.ts",
+        "name": "formatRFC3339",
+        "line": 41,
+        "source": "export function formatRFC3339(\n  date: DateArg<Date> & {},\n  options?: FormatRFC3339Options,\n): string {\n  const date_ = toDate(date, options?.in);\n\n  if (!isValid(date_)) {\n    throw new RangeError(\"Invalid time value\");\n  }\n\n  const fractionDigits = options?.fractionDigits ?? 0;\n\n  const day = addLeadingZeros(date_.getDate(), 2);\n  const month = addLeadingZeros(date_.getMonth() + 1, 2);\n  const year = date_.getFullYear();\n\n  const hour = addLeadingZeros(date_.getHours(), 2);\n  const minute = addLeadingZeros(date_.getMinutes(), 2);"
+      },
+      {
+        "path": "src/formatRFC7231/index.ts",
+        "name": "formatRFC7231",
+        "line": 43,
+        "source": "export function formatRFC7231(date: DateArg<Date> & {}): string {\n  const _date = toDate(date);\n\n  if (!isValid(_date)) {\n    throw new RangeError(\"Invalid time value\");\n  }\n\n  const dayName = days[_date.getUTCDay()];\n  const dayOfMonth = addLeadingZeros(_date.getUTCDate(), 2);\n  const monthName = months[_date.getUTCMonth()];\n  const year = _date.getUTCFullYear();\n\n  const hour = addLeadingZeros(_date.getUTCHours(), 2);\n  const minute = addLeadingZeros(_date.getUTCMinutes(), 2);\n  const second = addLeadingZeros(_date.getUTCSeconds(), 2);\n"
+      },
+      {
+        "path": "src/formatRelative/index.ts",
+        "name": "formatRelative",
+        "line": 58,
+        "source": "export function formatRelative(\n  date: DateArg<Date> & {},\n  baseDate: DateArg<Date> & {},\n  options?: FormatRelativeOptions,\n): string {\n  const [date_, baseDate_] = normalizeDates(options?.in, date, baseDate);\n\n  const defaultOptions = getDefaultOptions();\n  const locale = options?.locale ?? defaultOptions.locale ?? defaultLocale;\n  const weekStartsOn =\n    options?.weekStartsOn ??\n    options?.locale?.options?.weekStartsOn ??\n    defaultOptions.weekStartsOn ??\n    defaultOptions.locale?.options?.weekStartsOn ??\n    0;\n"
+      },
+      {
+        "path": "src/fromUnixTime/index.ts",
+        "name": "fromUnixTime",
+        "line": 30,
+        "source": "export function fromUnixTime<DateType extends Date = Date>(\n  unixTime: number,\n  options?: FromUnixTimeOptions<DateType> | undefined,\n): DateType {\n  return toDate(unixTime * 1000, options?.in);\n}"
+      },
+      {
+        "path": "src/getDayOfYear/index.ts",
+        "name": "getDayOfYear",
+        "line": 29,
+        "source": "export function getDayOfYear(\n  date: DateArg<Date> & {},\n  options?: GetDayOfYearOptions | undefined,\n): number {\n  const _date = toDate(date, options?.in);\n  const diff = differenceInCalendarDays(_date, startOfYear(_date));\n  const dayOfYear = diff + 1;\n  return dayOfYear;\n}"
+      },
+      {
+        "path": "src/getDaysInMonth/index.ts",
+        "name": "getDaysInMonth",
+        "line": 28,
+        "source": "export function getDaysInMonth(\n  date: DateArg<Date> & {},\n  options?: GetDaysInMonthOptions | undefined,\n): number {\n  const _date = toDate(date, options?.in);\n  const year = _date.getFullYear();\n  const monthIndex = _date.getMonth();\n  const lastDayOfMonth = constructFrom(_date, 0);\n  lastDayOfMonth.setFullYear(year, monthIndex + 1, 0);\n  lastDayOfMonth.setHours(0, 0, 0, 0);\n  return lastDayOfMonth.getDate();\n}"
+      },
+      {
+        "path": "src/getISOWeek/index.ts",
+        "name": "getISOWeek",
+        "line": 32,
+        "source": "export function getISOWeek(\n  date: DateArg<Date> & {},\n  options?: GetISOWeekOptions | undefined,\n): number {\n  const _date = toDate(date, options?.in);\n  const diff = +startOfISOWeek(_date) - +startOfISOWeekYear(_date);\n\n  // Round the number of weeks to the nearest integer because the number of\n  // milliseconds in a week is not constant (e.g. it's different in the week of\n  // the daylight saving time clock shift).\n  return Math.round(diff / millisecondsInWeek) + 1;\n}"
+      },
+      {
+        "path": "src/getISOWeekYear/index.ts",
+        "name": "getISOWeekYear",
+        "line": 31,
+        "source": "export function getISOWeekYear(\n  date: DateArg<Date> & {},\n  options?: GetISOWeekYearOptions | undefined,\n): number {\n  const _date = toDate(date, options?.in);\n  const year = _date.getFullYear();\n\n  const fourthOfJanuaryOfNextYear = constructFrom(_date, 0);\n  fourthOfJanuaryOfNextYear.setFullYear(year + 1, 0, 4);\n  fourthOfJanuaryOfNextYear.setHours(0, 0, 0, 0);\n  const startOfNextYear = startOfISOWeek(fourthOfJanuaryOfNextYear);\n\n  const fourthOfJanuaryOfThisYear = constructFrom(_date, 0);\n  fourthOfJanuaryOfThisYear.setFullYear(year, 0, 4);"
+      },
+      {
+        "path": "src/getOverlappingDaysInIntervals/index.ts",
+        "name": "getOverlappingDaysInIntervals",
+        "line": 42,
+        "source": "export function getOverlappingDaysInIntervals(\n  intervalLeft: Interval,\n  intervalRight: Interval,\n): number {\n  const [leftStart, leftEnd] = [\n    +toDate(intervalLeft.start),\n    +toDate(intervalLeft.end),\n  ].sort((a, b) => a - b);\n  const [rightStart, rightEnd] = [\n    +toDate(intervalRight.start),\n    +toDate(intervalRight.end),\n  ].sort((a, b) => a - b);\n\n  // Prevent NaN result if intervals don't overlap at all.\n  const isOverlapping = leftStart < rightEnd && rightStart < leftEnd;\n  if (!isOverlapping) return 0;\n"
+      },
+      {
+        "path": "src/getWeek/index.ts",
+        "name": "getWeek",
+        "line": 56,
+        "source": "export function getWeek(\n  date: DateArg<Date> & {},\n  options?: GetWeekOptions | undefined,\n): number {\n  const _date = toDate(date, options?.in);\n  const diff = +startOfWeek(_date, options) - +startOfWeekYear(_date, options);\n\n  // Round the number of weeks to the nearest integer because the number of\n  // milliseconds in a week is not constant (e.g. it's different in the week of\n  // the daylight saving time clock shift).\n  return Math.round(diff / millisecondsInWeek) + 1;\n}"
+      },
+      {
+        "path": "src/getWeeksInMonth/index.ts",
+        "name": "getWeeksInMonth",
+        "line": 44,
+        "source": "export function getWeeksInMonth(\n  date: DateArg<Date> & {},\n  options?: GetWeeksInMonthOptions | undefined,\n): number {\n  const contextDate = toDate(date, options?.in);\n  return (\n    differenceInCalendarWeeks(\n      lastDayOfMonth(contextDate, options),\n      startOfMonth(contextDate, options),\n      options,\n    ) + 1\n  );\n}"
+      },
+      {
+        "path": "src/interval/index.ts",
+        "name": "interval",
+        "line": 55,
+        "source": "export function interval<\n  StartDate extends DateArg<Date>,\n  EndDate extends DateArg<Date>,\n  Options extends IntervalOptions | undefined = undefined,\n>(\n  start: StartDate,\n  end: EndDate,\n  options?: Options,\n): IntervalResult<StartDate, EndDate, Options> {\n  const [_start, _end] = normalizeDates(options?.in, start, end);\n\n  if (isNaN(+_start)) throw new TypeError(\"Start date is invalid\");\n  if (isNaN(+_end)) throw new TypeError(\"End date is invalid\");\n\n  if (options?.assertPositive && +_start > +_end)"
+      },
+      {
+        "path": "src/intervalToDuration/index.ts",
+        "name": "intervalToDuration",
+        "line": 37,
+        "source": "export function intervalToDuration(\n  interval: Interval,\n  options?: IntervalToDurationOptions | undefined,\n): Duration {\n  const { start, end } = normalizeInterval(options?.in, interval);\n  const duration: Duration = {};\n\n  const years = differenceInYears(end, start);\n  if (years) duration.years = years;\n\n  const remainingMonths = add(start, { years: duration.years });\n  const months = differenceInMonths(end, remainingMonths);\n  if (months) duration.months = months;\n\n  const remainingDays = add(remainingMonths, { months: duration.months });"
+      },
+      {
+        "path": "src/intlFormatDistance/index.ts",
+        "name": "intlFormatDistance",
+        "line": 143,
+        "source": "export function intlFormatDistance(\n  laterDate: DateArg<Date> & {},\n  earlierDate: DateArg<Date> & {},\n  options?: IntlFormatDistanceOptions,\n): string {\n  let value: number = 0;\n  let unit: Intl.RelativeTimeFormatUnit;\n\n  const [laterDate_, earlierDate_] = normalizeDates(\n    options?.in,\n    laterDate,\n    earlierDate,\n  );\n\n  if (!options?.unit) {\n    // Get the unit based on diffInSeconds calculations if no unit is specified\n    const diffInSeconds = differenceInSeconds(laterDate_, earlierDate_); // The smallest unit\n"
+      },
+      {
+        "path": "src/isDate/index.ts",
+        "name": "isDate",
+        "line": 33,
+        "source": "export function isDate(value: unknown): value is Date {\n  return (\n    value instanceof Date ||\n    (typeof value === \"object\" &&\n      Object.prototype.toString.call(value) === \"[object Date]\")\n  );\n}"
+      },
+      {
+        "path": "src/isExists/index.ts",
+        "name": "isExists",
+        "line": 25,
+        "source": "export function isExists(year: number, month: number, day: number): boolean {\n  const date = new Date(year, month, day);\n  return (\n    date.getFullYear() === year &&\n    date.getMonth() === month &&\n    date.getDate() === day\n  );\n}"
+      },
+      {
+        "path": "src/isLeapYear/index.ts",
+        "name": "isLeapYear",
+        "line": 24,
+        "source": "export function isLeapYear(\n  date: DateArg<Date> & {},\n  options?: IsLeapYearOptions | undefined,\n): boolean {\n  const _date = toDate(date, options?.in);\n  const year = _date.getFullYear();\n  return year % 400 === 0 || (year % 4 === 0 && year % 100 !== 0);\n}"
+      },
+      {
+        "path": "src/isMatch/index.ts",
+        "name": "isMatch",
+        "line": 303,
+        "source": "export function isMatch(\n  dateStr: string,\n  formatStr: string,\n  options?: IsMatchOptions,\n): boolean {\n  return isValid(parse(dateStr, formatStr, new Date(), options));\n}"
+      },
+      {
+        "path": "src/isSameISOWeek/index.ts",
+        "name": "isSameISOWeek",
+        "line": 35,
+        "source": "export function isSameISOWeek(\n  laterDate: DateArg<Date> & {},\n  earlierDate: DateArg<Date> & {},\n  options?: IsSameISOWeekOptions | undefined,\n): boolean {\n  return isSameWeek(laterDate, earlierDate, { ...options, weekStartsOn: 1 });\n}"
+      },
+      {
+        "path": "src/isValid/index.ts",
+        "name": "isValid",
+        "line": 35,
+        "source": "export function isValid(date: unknown): boolean {\n  return !((!isDate(date) && typeof date !== \"number\") || isNaN(+toDate(date)));\n}"
+      },
+      {
+        "path": "src/isWithinInterval/index.ts",
+        "name": "isWithinInterval",
+        "line": 49,
+        "source": "export function isWithinInterval(\n  date: DateArg<Date> & {},\n  interval: Interval,\n  options?: IsWithinIntervalOptions | undefined,\n): boolean {\n  const time = +toDate(date, options?.in);\n  const [startTime, endTime] = [\n    +toDate(interval.start, options?.in),\n    +toDate(interval.end, options?.in),\n  ].sort((a, b) => a - b);\n\n  return time >= startTime && time <= endTime;\n}"
+      },
+      {
+        "path": "src/lightFormat/index.ts",
+        "name": "lightFormat",
+        "line": 87,
+        "source": "export function lightFormat(\n  date: DateArg<Date> & {},\n  formatStr: string,\n): string {\n  const date_ = toDate(date);\n\n  if (!isValid(date_)) {\n    throw new RangeError(\"Invalid time value\");\n  }\n\n  const tokens = formatStr.match(formattingTokensRegExp);\n\n  // The only case when formattingTokensRegExp doesn't match the string is when it's empty\n  if (!tokens) return \"\";\n\n  const result = tokens\n    .map((substring) => {\n      // Replace two single quote characters with one single quote character\n      if (substring === \"''\") {\n        return \"'\";"
+      },
+      {
+        "path": "src/nextDay/index.ts",
+        "name": "nextDay",
+        "line": 35,
+        "source": "export function nextDay<\n  DateType extends Date,\n  ResultDate extends Date = DateType,\n>(\n  date: DateArg<DateType>,\n  day: Day,\n  options?: NextDayOptions<ResultDate> | undefined,\n): ResultDate {\n  let delta = day - getDay(date, options);\n  if (delta <= 0) delta += 7;\n\n  return addDays(date, delta, options);\n}"
+      },
+      {
+        "path": "src/parse/index.ts",
+        "name": "parse",
+        "line": 360,
+        "source": "export function parse<\n  DateType extends Date,\n  ResultDate extends Date = DateType,\n>(\n  dateStr: string,\n  formatStr: string,\n  referenceDate: DateArg<DateType>,\n  options?: ParseOptions<ResultDate>,\n): ResultDate {\n  const invalidDate = () => constructFrom(options?.in || referenceDate, NaN);\n  const defaultOptions = getDefaultOptions();\n  const locale = options?.locale ?? defaultOptions.locale ?? defaultLocale;\n\n  const firstWeekContainsDate =\n    options?.firstWeekContainsDate ??\n    options?.locale?.options?.firstWeekContainsDate ??"
+      },
+      {
+        "path": "src/parseISO/index.ts",
+        "name": "parseISO",
+        "line": 51,
+        "source": "export function parseISO<\n  DateType extends Date,\n  ResultDate extends Date = DateType,\n>(argument: string, options?: ParseISOOptions<ResultDate>): ResultDate {\n  const invalidDate = () => constructFrom(options?.in, NaN);\n\n  const additionalDigits = options?.additionalDigits ?? 2;\n  const dateStrings = splitDateString(argument);\n\n  let date;\n  if (dateStrings.date) {\n    const parseYearResult = parseYear(dateStrings.date, additionalDigits);\n    date = parseDate(parseYearResult.restDateString, parseYearResult.year);\n  }\n"
+      },
+      {
+        "path": "src/parseJSON/index.ts",
+        "name": "parseJSON",
+        "line": 42,
+        "source": "export function parseJSON<ResultDate extends Date = Date>(\n  dateStr: string,\n  options?: ParseJSONOptions<ResultDate> | undefined,\n): ResultDate {\n  const parts = dateStr.match(\n    /(\\d{4})-(\\d{2})-(\\d{2})[T ](\\d{2}):(\\d{2}):(\\d{2})(?:\\.(\\d{0,7}))?(?:Z|(.)(\\d{2}):?(\\d{2})?)?/,\n  );\n\n  if (!parts) return toDate(NaN, options?.in);\n\n  return toDate(\n    Date.UTC(\n      +parts[1],\n      +parts[2] - 1,\n      +parts[3],\n      +parts[4] - (+parts[9] || 0) * (parts[8] == \"-\" ? -1 : 1),\n      +parts[5] - (+parts[10] || 0) * (parts[8] == \"-\" ? -1 : 1),"
+      },
+      {
+        "path": "src/roundToNearestMinutes/index.ts",
+        "name": "roundToNearestMinutes",
+        "line": 57,
+        "source": "export function roundToNearestMinutes<\n  DateType extends Date,\n  ResultDate extends Date = DateType,\n>(\n  date: DateArg<DateType>,\n  options?: RoundToNearestMinutesOptions<ResultDate>,\n): ResultDate {\n  const nearestTo = options?.nearestTo ?? 1;\n\n  if (nearestTo < 1 || nearestTo > 30) return constructFrom(date, NaN);\n\n  const date_ = toDate(date, options?.in);\n  const fractionalSeconds = date_.getSeconds() / 60;\n  const fractionalMilliseconds = date_.getMilliseconds() / 1000 / 60;\n  const minutes ="
+      },
+      {
+        "path": "src/setDayOfYear/index.ts",
+        "name": "setDayOfYear",
+        "line": 32,
+        "source": "export function setDayOfYear<\n  DateType extends Date,\n  ResultDate extends Date = DateType,\n>(\n  date: DateArg<DateType>,\n  dayOfYear: number,\n  options?: SetDayOfYearOptions<ResultDate> | undefined,\n): ResultDate {\n  const date_ = toDate(date, options?.in);\n  date_.setMonth(0);\n  date_.setDate(dayOfYear);\n  return date_;\n}"
+      },
+      {
+        "path": "src/setDefaultOptions/index.ts",
+        "name": "setDefaultOptions",
+        "line": 52,
+        "source": "export function setDefaultOptions(options: DefaultOptions): void {\n  const result: DefaultOptions = {};\n  const defaultOptions = getDefaultOptions();\n\n  for (const property in defaultOptions) {\n    if (Object.prototype.hasOwnProperty.call(defaultOptions, property)) {\n      // [TODO] I challenge you to fix the type\n      (result as any)[property] =\n        defaultOptions[property as keyof DefaultOptions];\n    }\n  }\n\n  for (const property in options) {\n    if (Object.prototype.hasOwnProperty.call(options, property)) {"
+      },
+      {
+        "path": "src/setMonth/index.ts",
+        "name": "setMonth",
+        "line": 34,
+        "source": "export function setMonth<\n  DateType extends Date,\n  ResultDate extends Date = DateType,\n>(\n  date: DateArg<DateType>,\n  month: number,\n  options?: SetMonthOptions<ResultDate> | undefined,\n): ResultDate {\n  const _date = toDate(date, options?.in);\n  const year = _date.getFullYear();\n  const day = _date.getDate();\n\n  const midMonth = constructFrom(options?.in || date, 0);\n  midMonth.setFullYear(year, month, 15);\n  midMonth.setHours(0, 0, 0, 0);\n  const daysInMonth = getDaysInMonth(midMonth);\n\n  // Set the earlier date, allows to wrap Jan 31 to Feb 28"
+      },
+      {
+        "path": "src/startOfISOWeekYear/index.ts",
+        "name": "startOfISOWeekYear",
+        "line": 37,
+        "source": "export function startOfISOWeekYear<\n  DateType extends Date,\n  ResultDate extends Date = DateType,\n>(\n  date: DateArg<DateType>,\n  options?: StartOfISOWeekYearOptions<ResultDate> | undefined,\n): ResultDate {\n  const year = getISOWeekYear(date, options);\n  const fourthOfJanuary = constructFrom(options?.in || date, 0);\n  fourthOfJanuary.setFullYear(year, 0, 4);\n  fourthOfJanuary.setHours(0, 0, 0, 0);\n  return startOfISOWeek(fourthOfJanuary);\n}"
+      },
+      {
+        "path": "src/startOfWeek/index.ts",
+        "name": "startOfWeek",
+        "line": 45,
+        "source": "export function startOfWeek<\n  DateType extends Date,\n  ResultDate extends Date = DateType,\n>(\n  date: DateArg<DateType>,\n  options?: StartOfWeekOptions<ResultDate>,\n): ResultDate {\n  const defaultOptions = getDefaultOptions();\n  const weekStartsOn =\n    options?.weekStartsOn ??\n    options?.locale?.options?.weekStartsOn ??\n    defaultOptions.weekStartsOn ??\n    defaultOptions.locale?.options?.weekStartsOn ??\n    0;\n\n  const _date = toDate(date, options?.in);\n  const day = _date.getDay();\n  const diff = (day < weekStartsOn ? 7 : 0) + day - weekStartsOn;"
+      },
+      {
+        "path": "src/transpose/index.ts",
+        "name": "transpose",
+        "line": 32,
+        "source": "export function transpose<InputDate extends Date, ResultDate extends Date>(\n  date: InputDate,\n  constructor:\n    | ResultDate\n    | GenericDateConstructor<ResultDate>\n    | ContextFn<ResultDate>,\n): ResultDate {\n  const date_ = isConstructor(constructor)\n    ? new constructor(0)\n    : constructFrom(constructor, 0);\n  date_.setFullYear(date.getFullYear(), date.getMonth(), date.getDate());\n  date_.setHours(\n    date.getHours(),\n    date.getMinutes(),\n    date.getSeconds(),\n    date.getMilliseconds(),\n  );\n  return date_;\n}"
+      }
+    ],
+    "queries": [
+      {
+        "q": "Перенести дату доставки на пять рабочих дней, пропуская субботу и воскресенье.",
+        "expect": "src/addBusinessDays/index.ts:addBusinessDays"
+      },
+      {
+        "q": "Что делает прибавление месяца к 31 января в коротком феврале?",
+        "expect": "src/addMonths/index.ts:addMonths"
+      },
+      {
+        "q": "Сдвинуть расписание на год с сохранением номера недели по ISO, а не календарной даты.",
+        "expect": "src/addISOWeekYears/index.ts:addISOWeekYears"
+      },
+      {
+        "q": "Два бронирования соприкасаются границами. Как включить этот случай в проверку пересечения?",
+        "expect": "src/areIntervalsOverlapping/index.ts:areIntervalsOverlapping"
+      },
+      {
+        "q": "Если пользователь выбрал дату вне диапазона, заменить её ближайшей допустимой границей.",
+        "expect": "src/clamp/index.ts:clamp"
+      },
+      {
+        "q": "Найти позицию ближайшего к текущему времени рейса в несортированном массиве дат.",
+        "expect": "src/closestIndexTo/index.ts:closestIndexTo"
+      },
+      {
+        "q": "Как отсортировать список событий от самых новых к старым, передав функцию в Array.sort?",
+        "expect": "src/compareDesc/index.ts:compareDesc"
+      },
+      {
+        "q": "Как при создании новой даты сохранить тип объекта из стороннего расширения Date?",
+        "expect": "src/constructFrom/index.ts:constructFrom"
+      },
+      {
+        "q": "Сколько будних дней прошло от отправки счёта до оплаты без учёта часов?",
+        "expect": "src/differenceInBusinessDays/index.ts:differenceInBusinessDays"
+      },
+      {
+        "q": "Вчера в 23:55 и сегодня в 00:05 должны различаться на день, хотя прошло десять минут.",
+        "expect": "src/differenceInCalendarDays/index.ts:differenceInCalendarDays"
+      },
+      {
+        "q": "Where is the number of complete months calculated for a subscription ending in February?",
+        "expect": "src/differenceInMonths/index.ts:differenceInMonths"
+      },
+      {
+        "q": "Сформировать список дат за период с шагом в три дня.",
+        "expect": "src/eachDayOfInterval/index.ts:eachDayOfInterval"
+      },
+      {
+        "q": "Какие числа текущего месяца попадают на выходные для подсветки в календаре?",
+        "expect": "src/eachWeekendOfMonth/index.ts:eachWeekendOfMonth"
+      },
+      {
+        "q": "Построить верхнюю границу фильтра по дню с точностью до последней миллисекунды.",
+        "expect": "src/endOfDay/index.ts:endOfDay"
+      },
+      {
+        "q": "Нужен момент закрытия отчётного квартала для заданной транзакции.",
+        "expect": "src/endOfQuarter/index.ts:endOfQuarter"
+      },
+      {
+        "q": "Как применить к дате локализованный шаблон с названием месяца и дня недели?",
+        "expect": "src/format/index.ts:format"
+      },
+      {
+        "q": "Для длительности между двумя моментами нужно точное число минут без слов «примерно» и «около».",
+        "expect": "src/formatDistanceStrict/index.ts:formatDistanceStrict"
+      },
+      {
+        "q": "Вывести объект из лет, месяцев и дней словами, пропустив нулевые компоненты.",
+        "expect": "src/formatDuration/index.ts:formatDuration"
+      },
+      {
+        "q": "Подготовить строку SQL timestamp с пробелом между датой и временем по ISO 9075.",
+        "expect": "src/formatISO9075/index.ts:formatISO9075"
+      },
+      {
+        "q": "Convert a duration object to the P1Y2M3DT4H5M6S notation.",
+        "expect": "src/formatISODuration/index.ts:formatISODuration"
+      },
+      {
+        "q": "Для API нужен RFC 3339 с настраиваемым количеством знаков у долей секунды.",
+        "expect": "src/formatRFC3339/index.ts:formatRFC3339"
+      },
+      {
+        "q": "Как сериализовать дату в GMT для HTTP-заголовка Last-Modified?",
+        "expect": "src/formatRFC7231/index.ts:formatRFC7231"
+      },
+      {
+        "q": "Где выбирается шаблон вроде «вчера в 15:00» относительно заданной опорной даты?",
+        "expect": "src/formatRelative/index.ts:formatRelative"
+      },
+      {
+        "q": "Сервер отдал время в секундах с начала эпохи, а конструктор Date принимает миллисекунды.",
+        "expect": "src/fromUnixTime/index.ts:fromUnixTime"
+      },
+      {
+        "q": "Как получить порядковый номер сегодняшнего дня с первого января?",
+        "expect": "src/getDayOfYear/index.ts:getDayOfYear"
+      },
+      {
+        "q": "Получить длину февраля в заданном году без ручного списка месяцев.",
+        "expect": "src/getDaysInMonth/index.ts:getDaysInMonth"
+      },
+      {
+        "q": "Вычислить номер недели по ISO 8601 для даты в начале января.",
+        "expect": "src/getISOWeek/index.ts:getISOWeek"
+      },
+      {
+        "q": "Как найти год, к которому относится неделя 31 декабря в календаре ISO?",
+        "expect": "src/getISOWeekYear/index.ts:getISOWeekYear"
+      },
+      {
+        "q": "Сколько календарных дней одновременно действуют два договора, если пересечение неполное?",
+        "expect": "src/getOverlappingDaysInIntervals/index.ts:getOverlappingDaysInIntervals"
+      },
+      {
+        "q": "Для сетки календаря требуется число строк с учётом настроенного первого дня недели.",
+        "expect": "src/getWeeksInMonth/index.ts:getWeeksInMonth"
+      },
+      {
+        "q": "Можно ли запретить обратные интервалы и выбросить ошибку, когда конец раньше начала?",
+        "expect": "src/interval/index.ts:interval"
+      },
+      {
+        "q": "Разложить возраст между датами рождения и осмотра на годы, месяцы и остаток дней.",
+        "expect": "src/intervalToDuration/index.ts:intervalToDuration"
+      },
+      {
+        "q": "How can I render relative time using the browser's Intl.RelativeTimeFormat?",
+        "expect": "src/intlFormatDistance/index.ts:intlFormatDistance"
+      },
+      {
+        "q": "Проверить введённые отдельно год, месяц и число до того, как Date нормализует 31 апреля.",
+        "expect": "src/isExists/index.ts:isExists"
+      },
+      {
+        "q": "Где реализовано исключение для вековых годов, не кратных четырёмстам?",
+        "expect": "src/isLeapYear/index.ts:isLeapYear"
+      },
+      {
+        "q": "Убедиться, что строка даты соответствует шаблону dd/MM/yyyy, без ручной регулярки.",
+        "expect": "src/isMatch/index.ts:isMatch"
+      },
+      {
+        "q": "Нужно сгруппировать дни по одной неделе с понедельника даже на границе года.",
+        "expect": "src/isSameISOWeek/index.ts:isSameISOWeek"
+      },
+      {
+        "q": "Как отфильтровать Invalid Date и значения, не представляющие допустимую дату?",
+        "expect": "src/isValid/index.ts:isValid"
+      },
+      {
+        "q": "Проверить, входит ли время встречи в окно доступности, включая оба конца.",
+        "expect": "src/isWithinInterval/index.ts:isWithinInterval"
+      },
+      {
+        "q": "Где реализовано упрощённое форматирование числовых дат без подключения локалей?",
+        "expect": "src/lightFormat/index.ts:lightFormat"
+      },
+      {
+        "q": "Найти ближайшую следующую дату для заданного номера дня недели.",
+        "expect": "src/nextDay/index.ts:nextDay"
+      },
+      {
+        "q": "Восстановить дату из пользовательского формата с опорным годом для отсутствующих полей.",
+        "expect": "src/parse/index.ts:parse"
+      },
+      {
+        "q": "Обработать строку ISO 8601 с часовым смещением и расширенной записью года.",
+        "expect": "src/parseISO/index.ts:parseISO"
+      },
+      {
+        "q": "Parse an API timestamp from JSON when the fractional seconds have more than three digits.",
+        "expect": "src/parseJSON/index.ts:parseJSON"
+      },
+      {
+        "q": "Округлить начало звонка до ближайшей четверти часа.",
+        "expect": "src/roundToNearestMinutes/index.ts:roundToNearestMinutes"
+      },
+      {
+        "q": "Как задать первый день недели глобально, не прокидывая параметры в каждый вызов?",
+        "expect": "src/setDefaultOptions/index.ts:setDefaultOptions"
+      },
+      {
+        "q": "Проставить сотый день года в существующей дате, сохранив часы.",
+        "expect": "src/setDayOfYear/index.ts:setDayOfYear"
+      },
+      {
+        "q": "Где вычисляется понедельник первой недели года, содержащей 4 января?",
+        "expect": "src/startOfISOWeekYear/index.ts:startOfISOWeekYear"
+      },
+      {
+        "q": "Для отчёта нужно получить полночь начала недели с настраиваемым днём старта.",
+        "expect": "src/startOfWeek/index.ts:startOfWeek"
+      },
+      {
+        "q": "Как перенести локальные компоненты даты в другой класс даты без копирования момента времени?",
+        "expect": "src/transpose/index.ts:transpose"
+      }
+    ]
+  },
+  "jsonnet": {
+    "language": "C#",
+    "repo": "https://github.com/JamesNK/Newtonsoft.Json",
+    "revision": "13.0.3",
+    "license": "The MIT License (MIT)\n\nCopyright (c) 2007 James Newton-King\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of\nthis software and associated documentation files (the \"Software\"), to deal in\nthe Software without restriction, including without limitation the rights to\nuse, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of\nthe Software, and to permit persons to whom the Software is furnished to do so,\nsubject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS\nFOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR\nCOPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER\nIN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN\nCONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.",
+    "files": {
+      "Src/Newtonsoft.Json/JsonReader.cs": "eda80d41e20e057cd0ac63c60ceb42697185217681b44fe26d09e0657b2a6672",
+      "Src/Newtonsoft.Json/JsonTextReader.cs": "a90a4b5899e60963dabfcfabe225a7ff23c6b46e310cf18a5afe7f4ac1b4f0a0",
+      "Src/Newtonsoft.Json/JsonTextWriter.cs": "65cedb29bbec9e82057d06f5eaa3a464240b385d84f8aa295abe760148d58f7f",
+      "Src/Newtonsoft.Json/JsonWriter.cs": "75b69b3ebed4305947adeed867ea8780ab2b03f0f3cbe6ffaa391ef56cdb4c73",
+      "Src/Newtonsoft.Json/JsonConvert.cs": "1e5dbc94b20b66bd488c48066ff0e254b7a9b382f3bd6e0bf358afc6f41997e4",
+      "Src/Newtonsoft.Json/JsonSerializer.cs": "1aa48b9cedf9cc9dc8c491ceb9368f2179d05ae732c804e4b83c8a00059da86b",
+      "Src/Newtonsoft.Json/Serialization/DefaultContractResolver.cs": "9bd3162a41f430969850fb6ac11a96b1fc3c6c2acce56850339fe605277f91c5",
+      "Src/Newtonsoft.Json/Serialization/JsonSerializerInternalReader.cs": "476b09c58f279a00838ed92807c4242bb4610ece7333e963d5fa4e0301556b0c",
+      "Src/Newtonsoft.Json/Serialization/JsonSerializerInternalWriter.cs": "dd0ff1d9427f1368e7fa40b31ca2adb0f02af462a6a3965f59fc41b6a2b62635",
+      "Src/Newtonsoft.Json/Linq/JContainer.cs": "f8a49367db0f3f92ec03ac87af341279386e799f0ec966a10d631390e08f25db",
+      "Src/Newtonsoft.Json/Linq/JObject.cs": "9c5766caac22f92368a83992ce2de7fc7a30dd617a6783b55b43f32b5a09890a",
+      "Src/Newtonsoft.Json/Linq/JToken.cs": "ce8e32a8743732d190d9be3838c5ec41304a4c0978fd5f40b3e7e5adca60b166",
+      "Src/Newtonsoft.Json/Linq/JValue.cs": "b0b4d9321d8ce001ad7196a5a802c8f16a6235cb57daf4e6fc066984a443115f",
+      "Src/Newtonsoft.Json/Utilities/StringUtils.cs": "540b9d609c568bc93e5105b2cbbca4f607574a39ae544a7f14394ccdb4632581",
+      "Src/Newtonsoft.Json/Utilities/DateTimeUtils.cs": "50ac164a240b692bbea1eec080fe08aba3a7bf1e89734feae6dfeb60a5eac3b6",
+      "Src/Newtonsoft.Json/Utilities/ConvertUtils.cs": "c218a880f8450becccf0d0a9a6ac72d61e62896821ac0758d55f5355757a9645",
+      "Src/Newtonsoft.Json/Converters/StringEnumConverter.cs": "c340d30ad3384302c21d8b7973d144258d39e717365f04518ec0dd82c93a7108",
+      "Src/Newtonsoft.Json/Converters/UnixDateTimeConverter.cs": "d004e6cc19d897dcf7bb3d7b8745af3d64c71b4967818bce46f802790833bb4a",
+      "Src/Newtonsoft.Json/Converters/RegexConverter.cs": "40dc4efaf5c4d66964523bb6bb38b166c46510035b78fe7d42dd496a0618c051",
+      "Src/Newtonsoft.Json/Converters/DataTableConverter.cs": "5458ce0690e881068bb29cb67a3bfa983ee581568fbbddc43e646d33123d1245",
+      "Src/Newtonsoft.Json/Converters/ExpandoObjectConverter.cs": "b81a53d919ab1851ce10345a7abd33930b92fc7c9d8a0e4722486520a5093958"
+    },
+    "definitions": [
+      {
+        "path": "Src/Newtonsoft.Json/Converters/DataTableConverter.cs",
+        "name": "WriteJson",
+        "line": 48,
+        "source": "        public override void WriteJson(JsonWriter writer, object? value, JsonSerializer serializer)\n        {\n            if (value == null)\n            {\n                writer.WriteNull();\n                return;\n            }\n\n            DataTable table = (DataTable)value;\n            DefaultContractResolver? resolver = serializer.ContractResolver as DefaultContractResolver;\n\n            writer.WriteStartArray();\n\n            foreach (DataRow row in table.Rows)\n            {\n                writer.WriteStartObject();"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Converters/ExpandoObjectConverter.cs",
+        "name": "ReadObject",
+        "line": 113,
+        "source": "        private object ReadObject(JsonReader reader)\n        {\n            IDictionary<string, object?> expandoObject = new ExpandoObject();\n\n            while (reader.Read())\n            {\n                switch (reader.TokenType)\n                {\n                    case JsonToken.PropertyName:\n                        string propertyName = reader.Value!.ToString()!;\n\n                        if (!reader.Read())\n                        {"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Converters/RegexConverter.cs",
+        "name": "WriteJson",
+        "line": 50,
+        "source": "        public override void WriteJson(JsonWriter writer, object? value, JsonSerializer serializer)\n        {\n            if (value == null)\n            {\n                writer.WriteNull();\n                return;\n            }\n\n            Regex regex = (Regex)value;\n\n#pragma warning disable 618\n            if (writer is BsonWriter bsonWriter)\n            {\n                WriteBson(bsonWriter, regex);\n            }\n#pragma warning restore 618\n            else\n            {\n                WriteJson(writer, regex, serializer);\n            }\n        }"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Converters/StringEnumConverter.cs",
+        "name": "ReadJson",
+        "line": 212,
+        "source": "        public override object? ReadJson(JsonReader reader, Type objectType, object? existingValue, JsonSerializer serializer)\n        {\n            if (reader.TokenType == JsonToken.Null)\n            {\n                if (!ReflectionUtils.IsNullableType(objectType))\n                {\n                    throw JsonSerializationException.Create(reader, \"Cannot convert null value to {0}.\".FormatWith(CultureInfo.InvariantCulture, objectType));\n                }\n\n                return null;\n            }\n"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Converters/UnixDateTimeConverter.cs",
+        "name": "WriteJson",
+        "line": 76,
+        "source": "        public override void WriteJson(JsonWriter writer, object? value, JsonSerializer serializer)\n        {\n            long seconds;\n\n            if (value is DateTime dateTime)\n            {\n                seconds = (long)(dateTime.ToUniversalTime() - UnixEpoch).TotalSeconds;\n            }\n#if HAVE_DATE_TIME_OFFSET\n            else if (value is DateTimeOffset dateTimeOffset)\n            {\n                seconds = (long)(dateTimeOffset.ToUniversalTime() - UnixEpoch).TotalSeconds;\n            }\n#endif\n            else\n            {"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/JsonConvert.cs",
+        "name": "EnsureFloatFormat",
+        "line": 273,
+        "source": "        private static string EnsureFloatFormat(double value, string text, FloatFormatHandling floatFormatHandling, char quoteChar, bool nullable)\n        {\n            if (floatFormatHandling == FloatFormatHandling.Symbol || !(double.IsInfinity(value) || double.IsNaN(value)))\n            {\n                return text;\n            }\n\n            if (floatFormatHandling == FloatFormatHandling.DefaultValue)\n            {\n                return (!nullable) ? \"0.0\" : Null;\n            }\n\n            return quoteChar + text + quoteChar;\n        }"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/JsonReader.cs",
+        "name": "Push",
+        "line": 337,
+        "source": "        private void Push(JsonContainerType value)\n        {\n            UpdateScopeWithFinishedValue();\n\n            if (_currentPosition.Type == JsonContainerType.None)\n            {\n                _currentPosition = new JsonPosition(value);\n            }\n            else\n            {\n                if (_stack == null)\n                {\n                    _stack = new List<JsonPosition>();\n                }\n\n                _stack.Add(_currentPosition);\n                _currentPosition = new JsonPosition(value);\n"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/JsonReader.cs",
+        "name": "ReadAsInt32",
+        "line": 402,
+        "source": "        public virtual int? ReadAsInt32()\n        {\n            JsonToken t = GetContentToken();\n\n            switch (t)\n            {\n                case JsonToken.None:\n                case JsonToken.Null:\n                case JsonToken.EndArray:\n                    return null;\n                case JsonToken.Integer:\n                case JsonToken.Float:\n                    object v = Value!;\n                    if (v is int i)\n                    {\n                        return i;\n                    }\n\n#if HAVE_BIG_INTEGER"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/JsonReader.cs",
+        "name": "ReadArrayIntoByteArray",
+        "line": 579,
+        "source": "        internal byte[] ReadArrayIntoByteArray()\n        {\n            List<byte> buffer = new List<byte>();\n\n            while (true)\n            {\n                if (!Read())\n                {\n                    SetToken(JsonToken.None);\n                }\n\n                if (ReadArrayElementIntoByteArrayReportDone(buffer))\n                {\n                    byte[] d = buffer.ToArray();\n                    SetToken(JsonToken.Bytes, d, false);\n                    return d;\n                }\n            }\n        }"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/JsonReader.cs",
+        "name": "Skip",
+        "line": 959,
+        "source": "        public void Skip()\n        {\n            if (TokenType == JsonToken.PropertyName)\n            {\n                Read();\n            }\n\n            if (JsonTokenUtils.IsStartToken(TokenType))\n            {\n                int depth = Depth;\n\n                while (Read() && (depth < Depth))\n                {\n                }\n            }\n        }"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/JsonReader.cs",
+        "name": "ValidateEnd",
+        "line": 1073,
+        "source": "        private void ValidateEnd(JsonToken endToken)\n        {\n            JsonContainerType currentObject = Pop();\n\n            if (GetTypeForCloseToken(endToken) != currentObject)\n            {\n                throw JsonReaderException.Create(this, \"JsonToken {0} is not valid for closing JsonType {1}.\".FormatWith(CultureInfo.InvariantCulture, endToken, currentObject));\n            }\n\n            if (Peek() != JsonContainerType.None || SupportMultipleContent)\n            {\n                _currentState = State.PostValue;\n            }\n            else"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/JsonReader.cs",
+        "name": "MoveToContent",
+        "line": 1243,
+        "source": "        internal bool MoveToContent()\n        {\n            JsonToken t = TokenType;\n            while (t == JsonToken.None || t == JsonToken.Comment)\n            {\n                if (!Read())\n                {\n                    return false;\n                }\n\n                t = TokenType;\n            }\n\n            return true;\n        }"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/JsonSerializer.cs",
+        "name": "ApplySerializerSettings",
+        "line": 651,
+        "source": "        private static void ApplySerializerSettings(JsonSerializer serializer, JsonSerializerSettings settings)\n        {\n            if (!CollectionUtils.IsNullOrEmpty(settings.Converters))\n            {\n                // insert settings converters at the beginning so they take precedence\n                // if user wants to remove one of the default converters they will have to do it manually\n                for (int i = 0; i < settings.Converters.Count; i++)\n                {"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/JsonSerializer.cs",
+        "name": "ResetReader",
+        "line": 987,
+        "source": "        private void ResetReader(JsonReader reader, CultureInfo? previousCulture, DateTimeZoneHandling? previousDateTimeZoneHandling, DateParseHandling? previousDateParseHandling, FloatParseHandling? previousFloatParseHandling, int? previousMaxDepth, string? previousDateFormatString)\n        {\n            // reset reader back to previous options\n            if (previousCulture != null)\n            {\n                reader.Culture = previousCulture;\n            }\n            if (previousDateTimeZoneHandling != null)\n            {"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/JsonTextReader.cs",
+        "name": "ParseString",
+        "line": 157,
+        "source": "        private void ParseString(char quote, ReadType readType)\n        {\n            _charPos++;\n\n            ShiftBufferIfNeeded();\n            ReadStringIntoBuffer(quote);\n            ParseReadString(quote, readType);\n        }"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/JsonTextReader.cs",
+        "name": "ReadStringIntoBuffer",
+        "line": 1136,
+        "source": "        private void ReadStringIntoBuffer(char quote)\n        {\n            MiscellaneousUtils.Assert(_chars != null);\n\n            int charPos = _charPos;\n            int initialPosition = _charPos;\n            int lastWritePosition = _charPos;\n            _stringBuffer.Position = 0;\n\n            while (true)\n            {\n                switch (_chars[charPos++])\n                {\n                    case '\\0':\n                        if (_charsUsed == charPos - 1)\n                        {\n                            charPos--;\n"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/JsonTextReader.cs",
+        "name": "ParseUnquotedProperty",
+        "line": 1641,
+        "source": "        private void ParseUnquotedProperty()\n        {\n            MiscellaneousUtils.Assert(_chars != null);\n\n            int initialPosition = _charPos;\n\n            // parse unquoted property name until whitespace or colon\n            while (true)\n            {\n                char currentChar = _chars[_charPos];\n                if (currentChar == '\\0')\n                {\n                    if (_charsUsed == _charPos)\n                    {\n                        if (ReadData(true) == 0)\n                        {"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/JsonTextReader.cs",
+        "name": "ParseNumber",
+        "line": 1963,
+        "source": "        private void ParseNumber(ReadType readType)\n        {\n            ShiftBufferIfNeeded();\n            MiscellaneousUtils.Assert(_chars != null);\n\n            char firstChar = _chars[_charPos];\n            int initialPosition = _charPos;\n\n            ReadNumberIntoBuffer();\n\n            ParseReadNumber(readType, firstChar, initialPosition);\n        }"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/JsonTextReader.cs",
+        "name": "ParseReadNumber",
+        "line": 1976,
+        "source": "        private void ParseReadNumber(ReadType readType, char firstChar, int initialPosition)\n        {\n            MiscellaneousUtils.Assert(_chars != null);\n\n            // set state to PostValue now so that if there is an error parsing the number then the reader can continue\n            SetPostValueState(true);\n\n            _stringReference = new StringReference(_chars, initialPosition, _charPos - initialPosition);\n\n            object numberValue;\n            JsonToken numberType;\n"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/JsonTextReader.cs",
+        "name": "ParseComment",
+        "line": 2258,
+        "source": "        private void ParseComment(bool setToken)\n        {\n            MiscellaneousUtils.Assert(_chars != null);\n\n            // should have already parsed / character before reaching this method\n            _charPos++;\n\n            if (!EnsureChars(1, false))\n            {\n                throw JsonReaderException.Create(this, \"Unexpected end while parsing comment.\");\n            }\n\n            bool singlelineComment;\n\n            if (_chars[_charPos] == '*')\n            {\n                singlelineComment = false;\n            }"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/JsonTextWriter.cs",
+        "name": "UpdateCharEscapeFlags",
+        "line": 313,
+        "source": "        private void UpdateCharEscapeFlags()\n        {\n            _charEscapeFlags = JavaScriptUtils.GetCharEscapeFlags(StringEscapeHandling, _quoteChar);\n        }"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/JsonTextWriter.cs",
+        "name": "WriteIndent",
+        "line": 321,
+        "source": "        protected override void WriteIndent()\n        {\n            // levels of indentation multiplied by the indent count\n            int currentIndentCount = Top * _indentation;\n\n            int newLineLen = SetIndentChars();\n\n            MiscellaneousUtils.Assert(_indentChars != null);\n            _writer.Write(_indentChars, 0, newLineLen + Math.Min(currentIndentCount, IndentCharBufferSize));\n\n            while ((currentIndentCount -= IndentCharBufferSize) > 0)\n            {"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/JsonWriter.cs",
+        "name": "BuildStateArray",
+        "line": 79,
+        "source": "        internal static State[][] BuildStateArray()\n        {\n            List<State[]> allStates = StateArrayTemplate.ToList();\n            State[] errorStates = StateArrayTemplate[0];\n            State[] valueStates = StateArrayTemplate[7];\n\n            EnumInfo enumValuesAndNames = EnumUtils.GetEnumValuesAndNames(typeof(JsonToken));\n\n            foreach (ulong valueToken in enumValuesAndNames.Values)\n            {\n                if (allStates.Count <= (int)valueToken)\n                {\n                    JsonToken token = (JsonToken)valueToken;"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/JsonWriter.cs",
+        "name": "AutoCompleteClose",
+        "line": 756,
+        "source": "        private void AutoCompleteClose(JsonContainerType type)\n        {\n            int levelsToComplete = CalculateLevelsToComplete(type);\n\n            for (int i = 0; i < levelsToComplete; i++)\n            {\n                JsonToken token = GetCloseTokenForType(Pop());\n\n                if (_currentState == State.Property)\n                {\n                    WriteNull();\n                }\n\n                if (_formatting == Formatting.Indented)\n                {"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/JsonWriter.cs",
+        "name": "AutoComplete",
+        "line": 866,
+        "source": "        internal void AutoComplete(JsonToken tokenBeingWritten)\n        {\n            // gets new state based on the current state and what is being written\n            State newState = StateArray[(int)tokenBeingWritten][(int)_currentState];\n\n            if (newState == State.Error)\n            {\n                throw JsonWriterException.Create(this, \"Token {0} in state {1} would result in an invalid JSON object.\".FormatWith(CultureInfo.InvariantCulture, tokenBeingWritten.ToString(), _currentState.ToString()), null);\n            }\n"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Linq/JContainer.cs",
+        "name": "EnsureParentToken",
+        "line": 331,
+        "source": "        internal JToken EnsureParentToken(JToken? item, bool skipParentCheck, bool copyAnnotations)\n        {\n            if (item == null)\n            {\n                return JValue.CreateNull();\n            }\n\n            if (skipParentCheck)\n            {\n                return item;\n            }\n\n            // to avoid a token having multiple parents or creating a recursive loop, create a copy if...\n            // the item already has a parent\n            // the item is being added to itself"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Linq/JContainer.cs",
+        "name": "InsertItem",
+        "line": 362,
+        "source": "        internal virtual bool InsertItem(int index, JToken? item, bool skipParentCheck, bool copyAnnotations)\n        {\n            IList<JToken> children = ChildrenTokens;\n\n            if (index > children.Count)\n            {\n                throw new ArgumentOutOfRangeException(nameof(index), \"Index must be within the bounds of the List.\");\n            }\n\n            CheckReentrancy();\n\n            item = EnsureParentToken(item, skipParentCheck, copyAnnotations);\n\n            JToken? previous = (index == 0) ? null : children[index - 1];"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Linq/JContainer.cs",
+        "name": "ReadProperty",
+        "line": 910,
+        "source": "        private static JProperty? ReadProperty(JsonReader r, JsonLoadSettings? settings, IJsonLineInfo? lineInfo, JContainer parent)\n        {\n            DuplicatePropertyNameHandling duplicatePropertyNameHandling = settings?.DuplicatePropertyNameHandling ?? DuplicatePropertyNameHandling.Replace;\n\n            JObject parentObject = (JObject)parent;\n            string propertyName = r.Value!.ToString()!;\n            JProperty? existingPropertyWithName = parentObject.Property(propertyName, StringComparison.Ordinal);"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Linq/JContainer.cs",
+        "name": "MergeEnumerableContent",
+        "line": 1176,
+        "source": "        internal static void MergeEnumerableContent(JContainer target, IEnumerable content, JsonMergeSettings? settings)\n        {\n            switch (settings?.MergeArrayHandling ?? MergeArrayHandling.Concat)\n            {\n                case MergeArrayHandling.Concat:\n                    foreach (object item in content)\n                    {\n                        target.Add(CreateFromContent(item));\n                    }\n                    break;\n                case MergeArrayHandling.Union:\n#if HAVE_HASH_SET"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Linq/JObject.cs",
+        "name": "MergeItem",
+        "line": 181,
+        "source": "        internal override void MergeItem(object content, JsonMergeSettings? settings)\n        {\n            if (!(content is JObject o))\n            {\n                return;\n            }\n\n            foreach (KeyValuePair<string, JToken?> contentItem in o)\n            {\n                JProperty? existingProperty = Property(contentItem.Key, settings?.PropertyNameComparison ?? StringComparison.Ordinal);\n\n                if (existingProperty == null)\n                {\n                    Add(contentItem.Key, contentItem.Value);\n                }"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Linq/JToken.cs",
+        "name": "AddAfterSelf",
+        "line": 236,
+        "source": "        public void AddAfterSelf(object? content)\n        {\n            if (_parent == null)\n            {\n                throw new InvalidOperationException(\"The parent is missing.\");\n            }\n\n            int index = _parent.IndexOfItem(this);\n            _parent.TryAddInternal(index + 1, content, false, copyAnnotations: true);\n        }"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Linq/JToken.cs",
+        "name": "GetAncestors",
+        "line": 280,
+        "source": "        internal IEnumerable<JToken> GetAncestors(bool self)\n        {\n            for (JToken? current = self ? this : Parent; current != null; current = current.Parent)\n            {\n                yield return current;\n            }\n        }"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Linq/JValue.cs",
+        "name": "CompareFloat",
+        "line": 406,
+        "source": "        private static int CompareFloat(object objA, object objB)\n        {\n            double d1 = Convert.ToDouble(objA, CultureInfo.InvariantCulture);\n            double d2 = Convert.ToDouble(objB, CultureInfo.InvariantCulture);\n\n            // take into account possible floating point errors\n            if (MathUtils.ApproxEquals(d1, d2))\n            {\n                return 0;\n            }\n\n            return d1.CompareTo(d2);\n        }"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Serialization/DefaultContractResolver.cs",
+        "name": "GetSerializableMembers",
+        "line": 225,
+        "source": "        protected virtual List<MemberInfo> GetSerializableMembers(Type objectType)\n        {\n            bool ignoreSerializableAttribute;\n#if HAVE_BINARY_SERIALIZATION\n            ignoreSerializableAttribute = IgnoreSerializableAttribute;\n#else\n            ignoreSerializableAttribute = true;\n#endif\n\n            MemberSerialization memberSerialization = JsonTypeReflector.GetObjectMemberSerialization(objectType, ignoreSerializableAttribute);\n\n            // Exclude index properties"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Serialization/DefaultContractResolver.cs",
+        "name": "CreateObjectContract",
+        "line": 340,
+        "source": "        protected virtual JsonObjectContract CreateObjectContract(Type objectType)\n        {\n            JsonObjectContract contract = new JsonObjectContract(objectType);\n            InitializeContract(contract);\n\n            bool ignoreSerializableAttribute;\n#if HAVE_BINARY_SERIALIZATION\n            ignoreSerializableAttribute = IgnoreSerializableAttribute;\n#else\n            ignoreSerializableAttribute = true;\n#endif\n"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Serialization/DefaultContractResolver.cs",
+        "name": "SetExtensionDataDelegates",
+        "line": 491,
+        "source": "        private static void SetExtensionDataDelegates(JsonObjectContract contract, MemberInfo member)\n        {\n            JsonExtensionDataAttribute? extensionDataAttribute = ReflectionUtils.GetAttribute<JsonExtensionDataAttribute>(member);\n            if (extensionDataAttribute == null)\n            {\n                return;\n            }\n\n            Type t = ReflectionUtils.GetMemberUnderlyingType(member);\n\n            ReflectionUtils.ImplementsGenericDefinition(t, typeof(IDictionary<,>), out Type? dictionaryType);\n"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Serialization/DefaultContractResolver.cs",
+        "name": "GetAttributeConstructor",
+        "line": 605,
+        "source": "        private ConstructorInfo? GetAttributeConstructor(Type objectType)\n        {\n            IEnumerator<ConstructorInfo> en = objectType.GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).Where(c => c.IsDefined(typeof(JsonConstructorAttribute), true)).GetEnumerator();\n\n            if (en.MoveNext())\n            {\n                ConstructorInfo conInfo = en.Current;\n                if (en.MoveNext())\n                {"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Serialization/DefaultContractResolver.cs",
+        "name": "CreateConstructorParameters",
+        "line": 687,
+        "source": "        protected virtual IList<JsonProperty> CreateConstructorParameters(ConstructorInfo constructor, JsonPropertyCollection memberProperties)\n        {\n            ParameterInfo[] constructorParameters = constructor.GetParameters();\n\n            JsonPropertyCollection parameterCollection = new JsonPropertyCollection(constructor.DeclaringType!);\n\n            foreach (ParameterInfo parameterInfo in constructorParameters)\n            {\n                if (parameterInfo.Name == null)\n                {\n                    continue;\n                }\n"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Serialization/DefaultContractResolver.cs",
+        "name": "ResolveCallbackMethods",
+        "line": 831,
+        "source": "        private void ResolveCallbackMethods(JsonContract contract, Type t)\n        {\n            GetCallbackMethodsForType(\n                t,\n                out List<SerializationCallback>? onSerializing,\n                out List<SerializationCallback>? onSerialized,\n                out List<SerializationCallback>? onDeserializing,\n                out List<SerializationCallback>? onDeserialized,\n                out List<SerializationErrorCallback>? onError);\n\n            if (onSerializing != null)\n            {"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Serialization/JsonSerializerInternalReader.cs",
+        "name": "CoerceEmptyStringToNull",
+        "line": 361,
+        "source": "        private static bool CoerceEmptyStringToNull(Type? objectType, JsonContract? contract, string s)\n        {\n            return StringUtils.IsNullOrEmpty(s) && objectType != null && objectType != typeof(string) && objectType != typeof(object) && contract != null && contract.IsNullable;\n        }"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Serialization/JsonSerializerInternalReader.cs",
+        "name": "ResolveTypeName",
+        "line": 778,
+        "source": "        private void ResolveTypeName(JsonReader reader, ref Type? objectType, ref JsonContract? contract, JsonProperty? member, JsonContainerContract? containerContract, JsonProperty? containerMember, string qualifiedTypeName)\n        {\n            TypeNameHandling resolvedTypeNameHandling =\n                member?.TypeNameHandling\n                ?? containerContract?.ItemTypeNameHandling\n                ?? containerMember?.ItemTypeNameHandling\n                ?? Serializer._typeNameHandling;\n"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Serialization/JsonSerializerInternalReader.cs",
+        "name": "ShouldSetPropertyValue",
+        "line": 1196,
+        "source": "        private bool ShouldSetPropertyValue(JsonProperty property, JsonObjectContract? contract, object? value)\n        {\n            if (value == null && ResolvedNullValueHandling(contract, property) == NullValueHandling.Ignore)\n            {\n                return false;\n            }\n\n            if (HasFlag(property.DefaultValueHandling.GetValueOrDefault(Serializer._defaultValueHandling), DefaultValueHandling.Ignore)"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Serialization/JsonSerializerInternalReader.cs",
+        "name": "CreateNewList",
+        "line": 1218,
+        "source": "        private IList CreateNewList(JsonReader reader, JsonArrayContract contract, out bool createdFromNonDefaultCreator)\n        {\n            // some types like non-generic IEnumerable can be serialized but not deserialized\n            if (!contract.CanDeserialize)\n            {\n                throw JsonSerializationException.Create(reader, \"Cannot create and populate list type {0}.\".FormatWith(CultureInfo.InvariantCulture, contract.CreatedType));\n            }\n\n            if (contract.OverrideCreator != null)\n            {"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Serialization/JsonSerializerInternalReader.cs",
+        "name": "PopulateMultidimensionalArray",
+        "line": 1477,
+        "source": "        private object PopulateMultidimensionalArray(IList list, JsonReader reader, JsonArrayContract contract, JsonProperty? containerProperty, string? id)\n        {\n            int rank = contract.UnderlyingType.GetArrayRank();\n\n            if (id != null)\n            {\n                AddReference(reader, id, list);\n            }\n\n            OnDeserializing(reader, contract, list);\n\n            JsonContract? collectionItemContract = GetContractSafe(contract.CollectionItemType);"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Serialization/JsonSerializerInternalReader.cs",
+        "name": "CreateObjectUsingCreatorWithParameters",
+        "line": 1951,
+        "source": "        private object CreateObjectUsingCreatorWithParameters(JsonReader reader, JsonObjectContract contract, JsonProperty? containerProperty, ObjectConstructor<object> creator, string? id)\n        {\n            ValidationUtils.ArgumentNotNull(creator, nameof(creator));\n\n            // only need to keep a track of properties' presence if they are required or a value should be defaulted if missing\n            bool trackPresence = (contract.HasRequiredOrDefaultValueProperties || HasFlag(Serializer._defaultValueHandling, DefaultValueHandling.Populate));\n"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Serialization/JsonSerializerInternalWriter.cs",
+        "name": "CheckForCircularReference",
+        "line": 300,
+        "source": "        private bool CheckForCircularReference(JsonWriter writer, object? value, JsonProperty? property, JsonContract? contract, JsonContainerContract? containerContract, JsonProperty? containerProperty)\n        {\n            if (value == null)\n            {\n                return true;\n            }\n\n            MiscellaneousUtils.Assert(contract != null);\n\n            if (contract.ContractType == JsonContractType.Primitive || contract.ContractType == JsonContractType.String)\n            {\n                return true;\n            }\n"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Serialization/JsonSerializerInternalWriter.cs",
+        "name": "WriteReference",
+        "line": 368,
+        "source": "        private void WriteReference(JsonWriter writer, object value)\n        {\n            string reference = GetReference(writer, value);\n\n            if (TraceWriter != null && TraceWriter.LevelFilter >= TraceLevel.Info)\n            {\n                TraceWriter.Trace(TraceLevel.Info, JsonPosition.FormatMessage(null, writer.Path, \"Writing object reference to Id '{0}' for {1}.\".FormatWith(CultureInfo.InvariantCulture, reference, value.GetType())), null);\n            }\n\n            writer.WriteStartObject();"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Serialization/JsonSerializerInternalWriter.cs",
+        "name": "SerializeObject",
+        "line": 468,
+        "source": "        private void SerializeObject(JsonWriter writer, object value, JsonObjectContract contract, JsonProperty? member, JsonContainerContract? collectionContract, JsonProperty? containerProperty)\n        {\n            OnSerializing(writer, contract, value);\n\n            _serializeStack.Add(value);\n\n            WriteObjectStart(writer, value, contract, member, collectionContract, containerProperty);\n\n            int initialDepth = writer.Top;\n\n            for (int index = 0; index < contract.Properties.Count; index++)\n            {"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Serialization/JsonSerializerInternalWriter.cs",
+        "name": "ShouldWriteType",
+        "line": 1012,
+        "source": "        private bool ShouldWriteType(TypeNameHandling typeNameHandlingFlag, JsonContract contract, JsonProperty? member, JsonContainerContract? containerContract, JsonProperty? containerProperty)\n        {\n            TypeNameHandling resolvedTypeNameHandling =\n                member?.TypeNameHandling\n                ?? containerProperty?.ItemTypeNameHandling\n                ?? containerContract?.ItemTypeNameHandling\n                ?? Serializer._typeNameHandling;\n\n            if (HasFlag(resolvedTypeNameHandling, typeNameHandlingFlag))\n            {"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Serialization/JsonSerializerInternalWriter.cs",
+        "name": "GetPropertyName",
+        "line": 1140,
+        "source": "        private string GetPropertyName(JsonWriter writer, object name, JsonContract contract, out bool escape)\n        {\n            if (contract.ContractType == JsonContractType.Primitive)\n            {\n                JsonPrimitiveContract primitiveContract = (JsonPrimitiveContract)contract;\n                switch (primitiveContract.TypeCode)\n                {\n                    case PrimitiveTypeCode.DateTime:\n                    case PrimitiveTypeCode.DateTimeNullable:\n                    {"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Serialization/JsonSerializerInternalWriter.cs",
+        "name": "ShouldSerialize",
+        "line": 1223,
+        "source": "        private bool ShouldSerialize(JsonWriter writer, JsonProperty property, object target)\n        {\n            if (property.ShouldSerialize == null)\n            {\n                return true;\n            }\n\n            bool shouldSerialize = property.ShouldSerialize(target);\n\n            if (TraceWriter != null && TraceWriter.LevelFilter >= TraceLevel.Verbose)\n            {"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Utilities/ConvertUtils.cs",
+        "name": "Int64TryParse",
+        "line": 770,
+        "source": "        public static ParseResult Int64TryParse(char[] chars, int start, int length, out long value)\n        {\n            value = 0;\n\n            if (length == 0)\n            {\n                return ParseResult.Invalid;\n            }\n\n            bool isNegative = (chars[start] == '-');\n\n            if (isNegative)\n            {\n                // text just a negative sign\n                if (length == 1)\n                {\n                    return ParseResult.Invalid;\n                }\n\n                start++;\n                length--;"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Utilities/ConvertUtils.cs",
+        "name": "TryHexTextToInt",
+        "line": 1556,
+        "source": "        public static bool TryHexTextToInt(char[] text, int start, int end, out int value)\n        {\n            value = 0;\n\n            for (int i = start; i < end; i++)\n            {\n                char ch = text[i];\n                int chValue;\n\n                if (ch <= 57 && ch >= 48)\n                {\n                    chValue = ch - 48;\n                }\n                else if (ch <= 70 && ch >= 65)\n                {\n                    chValue = ch - 55;\n                }\n                else if (ch <= 102 && ch >= 97)\n                {"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Utilities/DateTimeUtils.cs",
+        "name": "EnsureDateTime",
+        "line": 93,
+        "source": "        internal static DateTime EnsureDateTime(DateTime value, DateTimeZoneHandling timeZone)\n        {\n            switch (timeZone)\n            {\n                case DateTimeZoneHandling.Local:\n                    value = SwitchToLocalTime(value);\n                    break;\n                case DateTimeZoneHandling.Utc:\n                    value = SwitchToUtcTime(value);\n                    break;\n                case DateTimeZoneHandling.Unspecified:\n                    value = new DateTime(value.Ticks, DateTimeKind.Unspecified);"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Utilities/DateTimeUtils.cs",
+        "name": "TryParseMicrosoftDate",
+        "line": 492,
+        "source": "        private static bool TryParseMicrosoftDate(StringReference text, out long ticks, out TimeSpan offset, out DateTimeKind kind)\n        {\n            kind = DateTimeKind.Utc;\n\n            int index = text.IndexOf('+', 7, text.Length - 8);\n\n            if (index == -1)\n            {\n                index = text.IndexOf('-', 7, text.Length - 8);\n            }\n\n            if (index != -1)\n            {\n                kind = DateTimeKind.Local;\n\n                if (!TryReadOffset(text, index + text.StartIndex, out offset))\n                {"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Utilities/DateTimeUtils.cs",
+        "name": "WriteDefaultIsoDate",
+        "line": 686,
+        "source": "        internal static int WriteDefaultIsoDate(char[] chars, int start, DateTime dt)\n        {\n            int length = 19;\n\n            GetDateValues(dt, out int year, out int month, out int day);\n\n            CopyIntToCharArray(chars, start, year, 4);\n            chars[start + 4] = '-';\n            CopyIntToCharArray(chars, start + 5, month, 2);\n            chars[start + 7] = '-';\n            CopyIntToCharArray(chars, start + 8, day, 2);\n            chars[start + 10] = 'T';\n            CopyIntToCharArray(chars, start + 11, dt.Hour, 2);"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Utilities/StringUtils.cs",
+        "name": "ToCharAsUnicode",
+        "line": 121,
+        "source": "        public static void ToCharAsUnicode(char c, char[] buffer)\n        {\n            buffer[0] = '\\\\';\n            buffer[1] = 'u';\n            buffer[2] = MathUtils.IntToHex((c >> 12) & '\\x000f');\n            buffer[3] = MathUtils.IntToHex((c >> 8) & '\\x000f');\n            buffer[4] = MathUtils.IntToHex((c >> 4) & '\\x000f');\n            buffer[5] = MathUtils.IntToHex(c & '\\x000f');\n        }"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Utilities/StringUtils.cs",
+        "name": "ToCamelCase",
+        "line": 155,
+        "source": "        public static string ToCamelCase(string s)\n        {\n            if (StringUtils.IsNullOrEmpty(s) || !char.IsUpper(s[0]))\n            {\n                return s;\n            }\n\n            char[] chars = s.ToCharArray();\n\n            for (int i = 0; i < chars.Length; i++)\n            {\n                if (i == 1 && !char.IsUpper(chars[i]))\n                {\n                    break;\n                }\n\n                bool hasNext = (i + 1 < chars.Length);\n                if (i > 0 && hasNext && !char.IsUpper(chars[i + 1]))\n                {"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Utilities/StringUtils.cs",
+        "name": "ToLower",
+        "line": 196,
+        "source": "        private static char ToLower(char c)\n        {\n#if HAVE_CHAR_TO_LOWER_WITH_CULTURE\n            c = char.ToLower(c, CultureInfo.InvariantCulture);\n#else\n            c = char.ToLowerInvariant(c);\n#endif\n            return c;\n        }"
+      },
+      {
+        "path": "Src/Newtonsoft.Json/Utilities/StringUtils.cs",
+        "name": "ToSeparatedCase",
+        "line": 218,
+        "source": "        private static string ToSeparatedCase(string s, char separator)\n        {\n            if (StringUtils.IsNullOrEmpty(s))\n            {\n                return s;\n            }\n\n            StringBuilder sb = new StringBuilder();\n            SeparatedCaseState state = SeparatedCaseState.Start;\n\n            for (int i = 0; i < s.Length; i++)\n            {\n                if (s[i] == ' ')\n                {\n                    if (state != SeparatedCaseState.Start)\n                    {\n                        state = SeparatedCaseState.NewWord;"
+      }
+    ],
+    "queries": [
+      {
+        "q": "Пропустить незнакомое вложенное значение целиком и продолжить чтение за концом контейнера.",
+        "expect": "Src/Newtonsoft.Json/JsonReader.cs:Skip"
+      },
+      {
+        "q": "Как обнаруживается закрывающая скобка, которая не соответствует типу открытого контейнера?",
+        "expect": "Src/Newtonsoft.Json/JsonReader.cs:ValidateEnd"
+      },
+      {
+        "q": "Где массив целых чисел из токенов JSON собирается в byte[]?",
+        "expect": "Src/Newtonsoft.Json/JsonReader.cs:ReadArrayIntoByteArray"
+      },
+      {
+        "q": "При чтении глубокой вложенности нужно найти проверку превышения MaxDepth.",
+        "expect": "Src/Newtonsoft.Json/JsonReader.cs:Push"
+      },
+      {
+        "q": "Как парсер обрабатывает имя свойства объекта без кавычек?",
+        "expect": "Src/Newtonsoft.Json/JsonTextReader.cs:ParseUnquotedProperty"
+      },
+      {
+        "q": "Где разбираются escape-последовательности и суррогатные пары внутри строки?",
+        "expect": "Src/Newtonsoft.Json/JsonTextReader.cs:ReadStringIntoBuffer"
+      },
+      {
+        "q": "Как отличить однострочный комментарий от блочного при разборе JSON с комментариями?",
+        "expect": "Src/Newtonsoft.Json/JsonTextReader.cs:ParseComment"
+      },
+      {
+        "q": "Как при чтении литерала решается, перед нами восьмеричное, шестнадцатеричное или десятичное число?",
+        "expect": "Src/Newtonsoft.Json/JsonTextReader.cs:ParseReadNumber"
+      },
+      {
+        "q": "Где при форматированном выводе вычисляется отступ по уровню вложенности?",
+        "expect": "Src/Newtonsoft.Json/JsonTextWriter.cs:WriteIndent"
+      },
+      {
+        "q": "Какие настройки писателя влияют на выбор таблицы экранируемых символов?",
+        "expect": "Src/Newtonsoft.Json/JsonTextWriter.cs:UpdateCharEscapeFlags"
+      },
+      {
+        "q": "Закрыть незавершённые вложенные контейнеры при запросе конца внешнего объекта.",
+        "expect": "Src/Newtonsoft.Json/JsonWriter.cs:AutoCompleteClose"
+      },
+      {
+        "q": "Where are the writer's legal state transitions constructed for JSON tokens?",
+        "expect": "Src/Newtonsoft.Json/JsonWriter.cs:BuildStateArray"
+      },
+      {
+        "q": "Как учитывается политика сериализации бесконечности и NaN для nullable-чисел?",
+        "expect": "Src/Newtonsoft.Json/JsonConvert.cs:EnsureFloatFormat"
+      },
+      {
+        "q": "Где пользовательские конвертеры и параметры копируются из настроек в экземпляр сериализатора?",
+        "expect": "Src/Newtonsoft.Json/JsonSerializer.cs:ApplySerializerSettings"
+      },
+      {
+        "q": "После десериализации нужно вернуть внешнему reader исходную культуру и настройки разбора дат.",
+        "expect": "Src/Newtonsoft.Json/JsonSerializer.cs:ResetReader"
+      },
+      {
+        "q": "Как решается, включать ли непубличные поля и свойства в контракт типа?",
+        "expect": "Src/Newtonsoft.Json/Serialization/DefaultContractResolver.cs:GetSerializableMembers"
+      },
+      {
+        "q": "Выяснить, почему два конструктора с JsonConstructor приводят к ошибке при выборе конструктора.",
+        "expect": "Src/Newtonsoft.Json/Serialization/DefaultContractResolver.cs:GetAttributeConstructor"
+      },
+      {
+        "q": "Как подключаются геттер и сеттер словаря дополнительных полей JsonExtensionData?",
+        "expect": "Src/Newtonsoft.Json/Serialization/DefaultContractResolver.cs:SetExtensionDataDelegates"
+      },
+      {
+        "q": "Где находятся методы обратного вызова, помеченные OnSerializing и OnDeserialized?",
+        "expect": "Src/Newtonsoft.Json/Serialization/DefaultContractResolver.cs:ResolveCallbackMethods"
+      },
+      {
+        "q": "Связать параметры конструктора с одноимёнными JSON-свойствами при построении контракта.",
+        "expect": "Src/Newtonsoft.Json/Serialization/DefaultContractResolver.cs:CreateConstructorParameters"
+      },
+      {
+        "q": "В каких случаях пустая строка из JSON становится null при чтении nullable-типа?",
+        "expect": "Src/Newtonsoft.Json/Serialization/JsonSerializerInternalReader.cs:CoerceEmptyStringToNull"
+      },
+      {
+        "q": "Как при десериализации обрабатывается значение метаданных $type и проверяется совместимость типа?",
+        "expect": "Src/Newtonsoft.Json/Serialization/JsonSerializerInternalReader.cs:ResolveTypeName"
+      },
+      {
+        "q": "Заполнить вложенные измерения прямоугольного массива элементами из потока JSON.",
+        "expect": "Src/Newtonsoft.Json/Serialization/JsonSerializerInternalReader.cs:PopulateMultidimensionalArray"
+      },
+      {
+        "q": "Где вызывается конструктор с аргументами из прочитанных значений свойств?",
+        "expect": "Src/Newtonsoft.Json/Serialization/JsonSerializerInternalReader.cs:CreateObjectUsingCreatorWithParameters"
+      },
+      {
+        "q": "Why is a property setter skipped when the input equals the default value?",
+        "expect": "Src/Newtonsoft.Json/Serialization/JsonSerializerInternalReader.cs:ShouldSetPropertyValue"
+      },
+      {
+        "q": "Где выбирается, выбросить исключение или пропустить свойство при циклической ссылке?",
+        "expect": "Src/Newtonsoft.Json/Serialization/JsonSerializerInternalWriter.cs:CheckForCircularReference"
+      },
+      {
+        "q": "Как при повторной сериализации того же экземпляра выводится объект с полем $ref?",
+        "expect": "Src/Newtonsoft.Json/Serialization/JsonSerializerInternalWriter.cs:WriteReference"
+      },
+      {
+        "q": "Где принимается решение включить имя фактического типа в выходной JSON при TypeNameHandling.Auto?",
+        "expect": "Src/Newtonsoft.Json/Serialization/JsonSerializerInternalWriter.cs:ShouldWriteType"
+      },
+      {
+        "q": "Нужно преобразовать нестроковый ключ словаря, в том числе дату, в имя JSON-свойства.",
+        "expect": "Src/Newtonsoft.Json/Serialization/JsonSerializerInternalWriter.cs:GetPropertyName"
+      },
+      {
+        "q": "Как вызывается пользовательский предикат условной сериализации отдельного свойства?",
+        "expect": "Src/Newtonsoft.Json/Serialization/JsonSerializerInternalWriter.cs:ShouldSerialize"
+      },
+      {
+        "q": "Что происходит, если вставляемый узел дерева уже принадлежит другому контейнеру?",
+        "expect": "Src/Newtonsoft.Json/Linq/JContainer.cs:EnsureParentToken"
+      },
+      {
+        "q": "Найти реализацию объединения массивов по стратегиям Concat, Union и Replace.",
+        "expect": "Src/Newtonsoft.Json/Linq/JContainer.cs:MergeEnumerableContent"
+      },
+      {
+        "q": "Как при загрузке дерева обрабатывается повторное имя поля: ошибка, замена или игнорирование?",
+        "expect": "Src/Newtonsoft.Json/Linq/JContainer.cs:ReadProperty"
+      },
+      {
+        "q": "Как сливаются одноимённые вложенные свойства двух объектов с учётом MergeNullValueHandling?",
+        "expect": "Src/Newtonsoft.Json/Linq/JObject.cs:MergeItem"
+      },
+      {
+        "q": "Вставить новый узел сразу после выбранного элемента в родительской коллекции.",
+        "expect": "Src/Newtonsoft.Json/Linq/JToken.cs:AddAfterSelf"
+      },
+      {
+        "q": "Где перечисляются родители токена с опциональным включением самого узла?",
+        "expect": "Src/Newtonsoft.Json/Linq/JToken.cs:GetAncestors"
+      },
+      {
+        "q": "При сравнении числовых JSON-значений нужно учесть небольшую погрешность double.",
+        "expect": "Src/Newtonsoft.Json/Linq/JValue.cs:CompareFloat"
+      },
+      {
+        "q": "Преобразовать имя с начальной аббревиатурой из PascalCase в camelCase.",
+        "expect": "Src/Newtonsoft.Json/Utilities/StringUtils.cs:ToCamelCase"
+      },
+      {
+        "q": "Где общий алгоритм разбивает имя по регистру для snake_case и kebab-case?",
+        "expect": "Src/Newtonsoft.Json/Utilities/StringUtils.cs:ToSeparatedCase"
+      },
+      {
+        "q": "Записать символ в буфер в виде обратной косой черты, u и четырёх шестнадцатеричных цифр.",
+        "expect": "Src/Newtonsoft.Json/Utilities/StringUtils.cs:ToCharAsUnicode"
+      },
+      {
+        "q": "Разобрать дату вида /Date(1234567890000+0300)/ с отдельным смещением.",
+        "expect": "Src/Newtonsoft.Json/Utilities/DateTimeUtils.cs:TryParseMicrosoftDate"
+      },
+      {
+        "q": "Как в ISO-строке даты убираются лишние нули из дробной части секунды?",
+        "expect": "Src/Newtonsoft.Json/Utilities/DateTimeUtils.cs:WriteDefaultIsoDate"
+      },
+      {
+        "q": "Как политика DateTimeZoneHandling меняет Kind даты при переключении UTC и локального времени?",
+        "expect": "Src/Newtonsoft.Json/Utilities/DateTimeUtils.cs:EnsureDateTime"
+      },
+      {
+        "q": "Where does parsing a signed 64-bit integer detect overflow without using exceptions?",
+        "expect": "Src/Newtonsoft.Json/Utilities/ConvertUtils.cs:Int64TryParse"
+      },
+      {
+        "q": "Преобразовать часть символьного массива с цифрами A–F в целое число по основанию 16.",
+        "expect": "Src/Newtonsoft.Json/Utilities/ConvertUtils.cs:TryHexTextToInt"
+      },
+      {
+        "q": "Где конвертер enum отклоняет числовое значение, если разрешены только имена?",
+        "expect": "Src/Newtonsoft.Json/Converters/StringEnumConverter.cs:ReadJson"
+      },
+      {
+        "q": "Как при записи даты вычисляется число секунд от эпохи Unix и обрабатывается время до 1970 года?",
+        "expect": "Src/Newtonsoft.Json/Converters/UnixDateTimeConverter.cs:WriteJson"
+      },
+      {
+        "q": "Где регулярное выражение при сериализации направляется в BSON или обычный текстовый JSON?",
+        "expect": "Src/Newtonsoft.Json/Converters/RegexConverter.cs:WriteJson"
+      },
+      {
+        "q": "Сериализовать строки DataTable в массив объектов с именами колонок в качестве свойств.",
+        "expect": "Src/Newtonsoft.Json/Converters/DataTableConverter.cs:WriteJson"
+      },
+      {
+        "q": "Как динамически создать свойства ExpandoObject из полей входного JSON?",
+        "expect": "Src/Newtonsoft.Json/Converters/ExpandoObjectConverter.cs:ReadObject"
+      }
+    ]
+  },
+  "postgres": {
+    "language": "SQL",
+    "repo": "https://github.com/postgres/postgres",
+    "revision": "REL_17_0",
+    "license": "PostgreSQL Database Management System\n(formerly known as Postgres, then as Postgres95)\n\nPortions Copyright (c) 1996-2024, PostgreSQL Global Development Group\n\nPortions Copyright (c) 1994, The Regents of the University of California\n\nPermission to use, copy, modify, and distribute this software and its\ndocumentation for any purpose, without fee, and without a written agreement\nis hereby granted, provided that the above copyright notice and this\nparagraph and the following two paragraphs appear in all copies.\n\nIN NO EVENT SHALL THE UNIVERSITY OF CALIFORNIA BE LIABLE TO ANY PARTY FOR\nDIRECT, INDIRECT, SPECIAL, INCIDENTAL, OR CONSEQUENTIAL DAMAGES, INCLUDING\nLOST PROFITS, ARISING OUT OF THE USE OF THIS SOFTWARE AND ITS\nDOCUMENTATION, EVEN IF THE UNIVERSITY OF CALIFORNIA HAS BEEN ADVISED OF THE\nPOSSIBILITY OF SUCH DAMAGE.\n\nTHE UNIVERSITY OF CALIFORNIA SPECIFICALLY DISCLAIMS ANY WARRANTIES,\nINCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY\nAND FITNESS FOR A PARTICULAR PURPOSE.  THE SOFTWARE PROVIDED HEREUNDER IS\nON AN \"AS IS\" BASIS, AND THE UNIVERSITY OF CALIFORNIA HAS NO OBLIGATIONS TO\nPROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR MODIFICATIONS.",
+    "files": {
+      "src/backend/catalog/system_views.sql": "40844d5c419bbf6ccaaeafbe650b1cbd717bdb71ed19805fdaab99b68a8cc098"
+    },
+    "definitions": [
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_roles",
+        "line": 17,
+        "source": "CREATE VIEW pg_roles AS\n    SELECT\n        rolname,\n        rolsuper,\n        rolinherit,\n        rolcreaterole,\n        rolcreatedb,\n        rolcanlogin,\n        rolreplication,\n        rolconnlimit,\n        '********'::text as rolpassword,\n        rolvaliduntil,\n        rolbypassrls,\n        setconfig as rolconfig,\n        pg_authid.oid\n    FROM pg_authid LEFT JOIN pg_db_role_setting s\n    ON (pg_authid.oid = setrole AND setdatabase = 0);"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_shadow",
+        "line": 35,
+        "source": "CREATE VIEW pg_shadow AS\n    SELECT\n        rolname AS usename,\n        pg_authid.oid AS usesysid,\n        rolcreatedb AS usecreatedb,\n        rolsuper AS usesuper,\n        rolreplication AS userepl,\n        rolbypassrls AS usebypassrls,\n        rolpassword AS passwd,\n        rolvaliduntil AS valuntil,\n        setconfig AS useconfig\n    FROM pg_authid LEFT JOIN pg_db_role_setting s\n    ON (pg_authid.oid = setrole AND setdatabase = 0)\n    WHERE rolcanlogin;"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_group",
+        "line": 52,
+        "source": "CREATE VIEW pg_group AS\n    SELECT\n        rolname AS groname,\n        oid AS grosysid,\n        ARRAY(SELECT member FROM pg_auth_members WHERE roleid = pg_authid.oid) AS grolist\n    FROM pg_authid\n    WHERE NOT rolcanlogin;"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_user",
+        "line": 60,
+        "source": "CREATE VIEW pg_user AS\n    SELECT\n        usename,\n        usesysid,\n        usecreatedb,\n        usesuper,\n        userepl,\n        usebypassrls,\n        '********'::text as passwd,\n        valuntil,\n        useconfig\n    FROM pg_shadow;"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_policies",
+        "line": 73,
+        "source": "CREATE VIEW pg_policies AS\n    SELECT\n        N.nspname AS schemaname,\n        C.relname AS tablename,\n        pol.polname AS policyname,\n        CASE\n            WHEN pol.polpermissive THEN\n                'PERMISSIVE'\n            ELSE\n                'RESTRICTIVE'\n        END AS permissive,\n        CASE\n            WHEN pol.polroles = '{0}' THEN\n                string_to_array('public', '')\n            ELSE\n                ARRAY\n                (\n                    SELECT rolname\n                    FROM pg_catalog.pg_authid"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_rules",
+        "line": 108,
+        "source": "CREATE VIEW pg_rules AS\n    SELECT\n        N.nspname AS schemaname,\n        C.relname AS tablename,\n        R.rulename AS rulename,\n        pg_get_ruledef(R.oid) AS definition\n    FROM (pg_rewrite R JOIN pg_class C ON (C.oid = R.ev_class))\n        LEFT JOIN pg_namespace N ON (N.oid = C.relnamespace)\n    WHERE R.rulename != '_RETURN';"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_views",
+        "line": 118,
+        "source": "CREATE VIEW pg_views AS\n    SELECT\n        N.nspname AS schemaname,\n        C.relname AS viewname,\n        pg_get_userbyid(C.relowner) AS viewowner,\n        pg_get_viewdef(C.oid) AS definition\n    FROM pg_class C LEFT JOIN pg_namespace N ON (N.oid = C.relnamespace)\n    WHERE C.relkind = 'v';"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_tables",
+        "line": 127,
+        "source": "CREATE VIEW pg_tables AS\n    SELECT\n        N.nspname AS schemaname,\n        C.relname AS tablename,\n        pg_get_userbyid(C.relowner) AS tableowner,\n        T.spcname AS tablespace,\n        C.relhasindex AS hasindexes,\n        C.relhasrules AS hasrules,\n        C.relhastriggers AS hastriggers,\n        C.relrowsecurity AS rowsecurity\n    FROM pg_class C LEFT JOIN pg_namespace N ON (N.oid = C.relnamespace)\n         LEFT JOIN pg_tablespace T ON (T.oid = C.reltablespace)\n    WHERE C.relkind IN ('r', 'p');"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_matviews",
+        "line": 141,
+        "source": "CREATE VIEW pg_matviews AS\n    SELECT\n        N.nspname AS schemaname,\n        C.relname AS matviewname,\n        pg_get_userbyid(C.relowner) AS matviewowner,\n        T.spcname AS tablespace,\n        C.relhasindex AS hasindexes,\n        C.relispopulated AS ispopulated,\n        pg_get_viewdef(C.oid) AS definition\n    FROM pg_class C LEFT JOIN pg_namespace N ON (N.oid = C.relnamespace)\n         LEFT JOIN pg_tablespace T ON (T.oid = C.reltablespace)\n    WHERE C.relkind = 'm';"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_indexes",
+        "line": 154,
+        "source": "CREATE VIEW pg_indexes AS\n    SELECT\n        N.nspname AS schemaname,\n        C.relname AS tablename,\n        I.relname AS indexname,\n        T.spcname AS tablespace,\n        pg_get_indexdef(I.oid) AS indexdef\n    FROM pg_index X JOIN pg_class C ON (C.oid = X.indrelid)\n         JOIN pg_class I ON (I.oid = X.indexrelid)\n         LEFT JOIN pg_namespace N ON (N.oid = C.relnamespace)\n         LEFT JOIN pg_tablespace T ON (T.oid = I.reltablespace)\n    WHERE C.relkind IN ('r', 'm', 'p') AND I.relkind IN ('i', 'I');"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_sequences",
+        "line": 167,
+        "source": "CREATE VIEW pg_sequences AS\n    SELECT\n        N.nspname AS schemaname,\n        C.relname AS sequencename,\n        pg_get_userbyid(C.relowner) AS sequenceowner,\n        S.seqtypid::regtype AS data_type,\n        S.seqstart AS start_value,\n        S.seqmin AS min_value,\n        S.seqmax AS max_value,\n        S.seqincrement AS increment_by,\n        S.seqcycle AS cycle,\n        S.seqcache AS cache_size,\n        CASE\n            WHEN has_sequence_privilege(C.oid, 'SELECT,USAGE'::text)\n                THEN pg_sequence_last_value(C.oid)\n            ELSE NULL"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stats",
+        "line": 189,
+        "source": "CREATE VIEW pg_stats WITH (security_barrier) AS\n    SELECT\n        nspname AS schemaname,\n        relname AS tablename,\n        attname AS attname,\n        stainherit AS inherited,\n        stanullfrac AS null_frac,\n        stawidth AS avg_width,\n        stadistinct AS n_distinct,\n        CASE\n            WHEN stakind1 = 1 THEN stavalues1\n            WHEN stakind2 = 1 THEN stavalues2\n            WHEN stakind3 = 1 THEN stavalues3\n            WHEN stakind4 = 1 THEN stavalues4\n            WHEN stakind5 = 1 THEN stavalues5\n        END AS most_common_vals,"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stats_ext",
+        "line": 277,
+        "source": "CREATE VIEW pg_stats_ext WITH (security_barrier) AS\n    SELECT cn.nspname AS schemaname,\n           c.relname AS tablename,\n           sn.nspname AS statistics_schemaname,\n           s.stxname AS statistics_name,\n           pg_get_userbyid(s.stxowner) AS statistics_owner,\n           ( SELECT array_agg(a.attname ORDER BY a.attnum)\n             FROM unnest(s.stxkeys) k\n                  JOIN pg_attribute a\n                       ON (a.attrelid = s.stxrelid AND a.attnum = k)\n           ) AS attnames,"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_publication_tables",
+        "line": 385,
+        "source": "CREATE VIEW pg_publication_tables AS\n    SELECT\n        P.pubname AS pubname,\n        N.nspname AS schemaname,\n        C.relname AS tablename,\n        ( SELECT array_agg(a.attname ORDER BY a.attnum)\n          FROM pg_attribute a\n          WHERE a.attrelid = GPT.relid AND\n                a.attnum = ANY(GPT.attrs)\n        ) AS attnames,\n        pg_get_expr(GPT.qual, GPT.relid) AS rowfilter\n    FROM pg_publication P,\n         LATERAL pg_get_publication_tables(P.pubname) GPT,\n         pg_class C JOIN pg_namespace N ON (N.oid = C.relnamespace)"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_locks",
+        "line": 401,
+        "source": "CREATE VIEW pg_locks AS\n    SELECT * FROM pg_lock_status() AS L;"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_cursors",
+        "line": 404,
+        "source": "CREATE VIEW pg_cursors AS\n    SELECT * FROM pg_cursor() AS C;"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_available_extensions",
+        "line": 407,
+        "source": "CREATE VIEW pg_available_extensions AS\n    SELECT E.name, E.default_version, X.extversion AS installed_version,\n           E.comment\n      FROM pg_available_extensions() AS E\n           LEFT JOIN pg_extension AS X ON E.name = X.extname;"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_available_extension_versions",
+        "line": 413,
+        "source": "CREATE VIEW pg_available_extension_versions AS\n    SELECT E.name, E.version, (X.extname IS NOT NULL) AS installed,\n           E.superuser, E.trusted, E.relocatable,\n           E.schema, E.requires, E.comment\n      FROM pg_available_extension_versions() AS E\n           LEFT JOIN pg_extension AS X\n             ON E.name = X.extname AND E.version = X.extversion;"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_prepared_xacts",
+        "line": 421,
+        "source": "CREATE VIEW pg_prepared_xacts AS\n    SELECT P.transaction, P.gid, P.prepared,\n           U.rolname AS owner, D.datname AS database\n    FROM pg_prepared_xact() AS P\n         LEFT JOIN pg_authid U ON P.ownerid = U.oid\n         LEFT JOIN pg_database D ON P.dbid = D.oid;"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_prepared_statements",
+        "line": 428,
+        "source": "CREATE VIEW pg_prepared_statements AS\n    SELECT * FROM pg_prepared_statement() AS P;"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_seclabels",
+        "line": 431,
+        "source": "CREATE VIEW pg_seclabels AS\nSELECT\n    l.objoid, l.classoid, l.objsubid,\n    CASE WHEN rel.relkind IN ('r', 'p') THEN 'table'::text\n         WHEN rel.relkind = 'v' THEN 'view'::text\n         WHEN rel.relkind = 'm' THEN 'materialized view'::text\n         WHEN rel.relkind = 'S' THEN 'sequence'::text\n         WHEN rel.relkind = 'f' THEN 'foreign table'::text END AS objtype,\n    rel.relnamespace AS objnamespace,\n    CASE WHEN pg_table_is_visible(rel.oid)\n         THEN quote_ident(rel.relname)"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_settings",
+        "line": 608,
+        "source": "CREATE VIEW pg_settings AS\n    SELECT * FROM pg_show_all_settings() AS A;"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_file_settings",
+        "line": 622,
+        "source": "CREATE VIEW pg_file_settings AS\n   SELECT * FROM pg_show_all_file_settings() AS A;"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_hba_file_rules",
+        "line": 628,
+        "source": "CREATE VIEW pg_hba_file_rules AS\n   SELECT * FROM pg_hba_file_rules() AS A;"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_ident_file_mappings",
+        "line": 634,
+        "source": "CREATE VIEW pg_ident_file_mappings AS\n   SELECT * FROM pg_ident_file_mappings() AS A;"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_timezone_names",
+        "line": 643,
+        "source": "CREATE VIEW pg_timezone_names AS\n    SELECT * FROM pg_timezone_names();"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_config",
+        "line": 646,
+        "source": "CREATE VIEW pg_config AS\n    SELECT * FROM pg_config();"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_shmem_allocations",
+        "line": 652,
+        "source": "CREATE VIEW pg_shmem_allocations AS\n    SELECT * FROM pg_get_shmem_allocations();"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_backend_memory_contexts",
+        "line": 660,
+        "source": "CREATE VIEW pg_backend_memory_contexts AS\n    SELECT * FROM pg_get_backend_memory_contexts();"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_all_tables",
+        "line": 670,
+        "source": "CREATE VIEW pg_stat_all_tables AS\n    SELECT\n            C.oid AS relid,\n            N.nspname AS schemaname,\n            C.relname AS relname,\n            pg_stat_get_numscans(C.oid) AS seq_scan,\n            pg_stat_get_lastscan(C.oid) AS last_seq_scan,\n            pg_stat_get_tuples_returned(C.oid) AS seq_tup_read,\n            sum(pg_stat_get_numscans(I.indexrelid))::bigint AS idx_scan,\n            max(pg_stat_get_lastscan(I.indexrelid)) AS last_idx_scan,\n            sum(pg_stat_get_tuples_fetched(I.indexrelid))::bigint +"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_xact_all_tables",
+        "line": 705,
+        "source": "CREATE VIEW pg_stat_xact_all_tables AS\n    SELECT\n            C.oid AS relid,\n            N.nspname AS schemaname,\n            C.relname AS relname,\n            pg_stat_get_xact_numscans(C.oid) AS seq_scan,\n            pg_stat_get_xact_tuples_returned(C.oid) AS seq_tup_read,\n            sum(pg_stat_get_xact_numscans(I.indexrelid))::bigint AS idx_scan,\n            sum(pg_stat_get_xact_tuples_fetched(I.indexrelid))::bigint +\n            pg_stat_get_xact_tuples_fetched(C.oid) AS idx_tup_fetch,"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_user_tables",
+        "line": 736,
+        "source": "CREATE VIEW pg_stat_user_tables AS\n    SELECT * FROM pg_stat_all_tables\n    WHERE schemaname NOT IN ('pg_catalog', 'information_schema') AND\n          schemaname !~ '^pg_toast';"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_xact_user_tables",
+        "line": 741,
+        "source": "CREATE VIEW pg_stat_xact_user_tables AS\n    SELECT * FROM pg_stat_xact_all_tables\n    WHERE schemaname NOT IN ('pg_catalog', 'information_schema') AND\n          schemaname !~ '^pg_toast';"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_statio_all_tables",
+        "line": 746,
+        "source": "CREATE VIEW pg_statio_all_tables AS\n    SELECT\n            C.oid AS relid,\n            N.nspname AS schemaname,\n            C.relname AS relname,\n            pg_stat_get_blocks_fetched(C.oid) -\n                    pg_stat_get_blocks_hit(C.oid) AS heap_blks_read,\n            pg_stat_get_blocks_hit(C.oid) AS heap_blks_hit,\n            I.idx_blks_read AS idx_blks_read,\n            I.idx_blks_hit AS idx_blks_hit,\n            pg_stat_get_blocks_fetched(T.oid) -\n                    pg_stat_get_blocks_hit(T.oid) AS toast_blks_read,"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_all_indexes",
+        "line": 790,
+        "source": "CREATE VIEW pg_stat_all_indexes AS\n    SELECT\n            C.oid AS relid,\n            I.oid AS indexrelid,\n            N.nspname AS schemaname,\n            C.relname AS relname,\n            I.relname AS indexrelname,\n            pg_stat_get_numscans(I.oid) AS idx_scan,\n            pg_stat_get_lastscan(I.oid) AS last_idx_scan,\n            pg_stat_get_tuples_returned(I.oid) AS idx_tup_read,\n            pg_stat_get_tuples_fetched(I.oid) AS idx_tup_fetch\n    FROM pg_class C JOIN\n            pg_index X ON C.oid = X.indrelid JOIN"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_statio_user_indexes",
+        "line": 838,
+        "source": "CREATE VIEW pg_statio_user_indexes AS\n    SELECT * FROM pg_statio_all_indexes\n    WHERE schemaname NOT IN ('pg_catalog', 'information_schema') AND\n          schemaname !~ '^pg_toast';"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_activity",
+        "line": 865,
+        "source": "CREATE VIEW pg_stat_activity AS\n    SELECT\n            S.datid AS datid,\n            D.datname AS datname,\n            S.pid,\n            S.leader_pid,\n            S.usesysid,\n            U.rolname AS usename,\n            S.application_name,\n            S.client_addr,\n            S.client_hostname,\n            S.client_port,\n            S.backend_start,\n            S.xact_start,\n            S.query_start,\n            S.state_change,\n            S.wait_event_type,\n            S.wait_event,\n            S.state,\n            S.backend_xid,"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_replication",
+        "line": 893,
+        "source": "CREATE VIEW pg_stat_replication AS\n    SELECT\n            S.pid,\n            S.usesysid,\n            U.rolname AS usename,\n            S.application_name,\n            S.client_addr,\n            S.client_hostname,\n            S.client_port,\n            S.backend_start,\n            S.backend_xmin,\n            W.state,\n            W.sent_lsn,\n            W.write_lsn,\n            W.flush_lsn,\n            W.replay_lsn,\n            W.write_lag,\n            W.flush_lag,\n            W.replay_lag,\n            W.sync_priority,\n            W.sync_state,"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_wal_receiver",
+        "line": 932,
+        "source": "CREATE VIEW pg_stat_wal_receiver AS\n    SELECT\n            s.pid,\n            s.status,\n            s.receive_start_lsn,\n            s.receive_start_tli,\n            s.written_lsn,\n            s.flushed_lsn,\n            s.received_tli,\n            s.last_msg_send_time,\n            s.last_msg_receipt_time,\n            s.latest_end_lsn,\n            s.latest_end_time,\n            s.slot_name,\n            s.sender_host,\n            s.sender_port,\n            s.conninfo\n    FROM pg_stat_get_wal_receiver() s\n    WHERE s.pid IS NOT NULL;"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_subscription",
+        "line": 966,
+        "source": "CREATE VIEW pg_stat_subscription AS\n    SELECT\n            su.oid AS subid,\n            su.subname,\n            st.worker_type,\n            st.pid,\n            st.leader_pid,\n            st.relid,\n            st.received_lsn,\n            st.last_msg_send_time,\n            st.last_msg_receipt_time,\n            st.latest_end_lsn,\n            st.latest_end_time\n    FROM pg_subscription su\n            LEFT JOIN pg_stat_get_subscription(NULL) st\n                      ON (st.subid = su.oid);"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_ssl",
+        "line": 983,
+        "source": "CREATE VIEW pg_stat_ssl AS\n    SELECT\n            S.pid,\n            S.ssl,\n            S.sslversion AS version,\n            S.sslcipher AS cipher,\n            S.sslbits AS bits,\n            S.ssl_client_dn AS client_dn,\n            S.ssl_client_serial AS client_serial,\n            S.ssl_issuer_dn AS issuer_dn\n    FROM pg_stat_get_activity(NULL) AS S\n    WHERE S.client_port IS NOT NULL;"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_gssapi",
+        "line": 996,
+        "source": "CREATE VIEW pg_stat_gssapi AS\n    SELECT\n            S.pid,\n            S.gss_auth AS gss_authenticated,\n            S.gss_princ AS principal,\n            S.gss_enc AS encrypted,\n            S.gss_delegation AS credentials_delegated\n    FROM pg_stat_get_activity(NULL) AS S\n    WHERE S.client_port IS NOT NULL;"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_replication_slots",
+        "line": 1006,
+        "source": "CREATE VIEW pg_replication_slots AS\n    SELECT\n            L.slot_name,\n            L.plugin,\n            L.slot_type,\n            L.datoid,\n            D.datname AS database,\n            L.temporary,\n            L.active,\n            L.active_pid,\n            L.xmin,\n            L.catalog_xmin,\n            L.restart_lsn,\n            L.confirmed_flush_lsn,\n            L.wal_status,\n            L.safe_wal_size,\n            L.two_phase,\n            L.inactive_since,\n            L.conflicting,\n            L.invalidation_reason,\n            L.failover,"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_replication_slots",
+        "line": 1031,
+        "source": "CREATE VIEW pg_stat_replication_slots AS\n    SELECT\n            s.slot_name,\n            s.spill_txns,\n            s.spill_count,\n            s.spill_bytes,\n            s.stream_txns,\n            s.stream_count,\n            s.stream_bytes,\n            s.total_txns,\n            s.total_bytes,\n            s.stats_reset\n    FROM pg_replication_slots as r,\n        LATERAL pg_stat_get_replication_slot(slot_name) as s\n    WHERE r.datoid IS NOT NULL; -- excluding physical slots\n\nCREATE VIEW pg_stat_database AS\n    SELECT\n            D.oid AS datid,"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_database",
+        "line": 1047,
+        "source": "CREATE VIEW pg_stat_database AS\n    SELECT\n            D.oid AS datid,\n            D.datname AS datname,\n                CASE\n                    WHEN (D.oid = (0)::oid) THEN 0\n                    ELSE pg_stat_get_db_numbackends(D.oid)\n                END AS numbackends,\n            pg_stat_get_db_xact_commit(D.oid) AS xact_commit,\n            pg_stat_get_db_xact_rollback(D.oid) AS xact_rollback,\n            pg_stat_get_db_blocks_fetched(D.oid) -\n                    pg_stat_get_db_blocks_hit(D.oid) AS blks_read,"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_database_conflicts",
+        "line": 1087,
+        "source": "CREATE VIEW pg_stat_database_conflicts AS\n    SELECT\n            D.oid AS datid,\n            D.datname AS datname,\n            pg_stat_get_db_conflict_tablespace(D.oid) AS confl_tablespace,\n            pg_stat_get_db_conflict_lock(D.oid) AS confl_lock,\n            pg_stat_get_db_conflict_snapshot(D.oid) AS confl_snapshot,\n            pg_stat_get_db_conflict_bufferpin(D.oid) AS confl_bufferpin,\n            pg_stat_get_db_conflict_startup_deadlock(D.oid) AS confl_deadlock,\n            pg_stat_get_db_conflict_logicalslot(D.oid) AS confl_active_logicalslot"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_user_functions",
+        "line": 1099,
+        "source": "CREATE VIEW pg_stat_user_functions AS\n    SELECT\n            P.oid AS funcid,\n            N.nspname AS schemaname,\n            P.proname AS funcname,\n            pg_stat_get_function_calls(P.oid) AS calls,\n            pg_stat_get_function_total_time(P.oid) AS total_time,\n            pg_stat_get_function_self_time(P.oid) AS self_time\n    FROM pg_proc P LEFT JOIN pg_namespace N ON (N.oid = P.pronamespace)\n    WHERE P.prolang != 12  -- fast check to eliminate built-in functions\n          AND pg_stat_get_function_calls(P.oid) IS NOT NULL;"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_archiver",
+        "line": 1123,
+        "source": "CREATE VIEW pg_stat_archiver AS\n    SELECT\n        s.archived_count,\n        s.last_archived_wal,\n        s.last_archived_time,\n        s.failed_count,\n        s.last_failed_wal,\n        s.last_failed_time,\n        s.stats_reset\n    FROM pg_stat_get_archiver() s;"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_bgwriter",
+        "line": 1134,
+        "source": "CREATE VIEW pg_stat_bgwriter AS\n    SELECT\n        pg_stat_get_bgwriter_buf_written_clean() AS buffers_clean,\n        pg_stat_get_bgwriter_maxwritten_clean() AS maxwritten_clean,\n        pg_stat_get_buf_alloc() AS buffers_alloc,\n        pg_stat_get_bgwriter_stat_reset_time() AS stats_reset;"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_checkpointer",
+        "line": 1141,
+        "source": "CREATE VIEW pg_stat_checkpointer AS\n    SELECT\n        pg_stat_get_checkpointer_num_timed() AS num_timed,\n        pg_stat_get_checkpointer_num_requested() AS num_requested,\n        pg_stat_get_checkpointer_restartpoints_timed() AS restartpoints_timed,\n        pg_stat_get_checkpointer_restartpoints_requested() AS restartpoints_req,\n        pg_stat_get_checkpointer_restartpoints_performed() AS restartpoints_done,\n        pg_stat_get_checkpointer_write_time() AS write_time,\n        pg_stat_get_checkpointer_sync_time() AS sync_time,"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_io",
+        "line": 1153,
+        "source": "CREATE VIEW pg_stat_io AS\nSELECT\n       b.backend_type,\n       b.object,\n       b.context,\n       b.reads,\n       b.read_time,\n       b.writes,\n       b.write_time,\n       b.writebacks,\n       b.writeback_time,\n       b.extends,\n       b.extend_time,\n       b.op_bytes,\n       b.hits,\n       b.evictions,\n       b.reuses,\n       b.fsyncs,\n       b.fsync_time,\n       b.stats_reset\nFROM pg_stat_get_io() b;"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_wal",
+        "line": 1175,
+        "source": "CREATE VIEW pg_stat_wal AS\n    SELECT\n        w.wal_records,\n        w.wal_fpi,\n        w.wal_bytes,\n        w.wal_buffers_full,\n        w.wal_write,\n        w.wal_sync,\n        w.wal_write_time,\n        w.wal_sync_time,\n        w.stats_reset\n    FROM pg_stat_get_wal() w;"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_progress_analyze",
+        "line": 1188,
+        "source": "CREATE VIEW pg_stat_progress_analyze AS\n    SELECT\n        S.pid AS pid, S.datid AS datid, D.datname AS datname,\n        CAST(S.relid AS oid) AS relid,\n        CASE S.param1 WHEN 0 THEN 'initializing'\n                      WHEN 1 THEN 'acquiring sample rows'\n                      WHEN 2 THEN 'acquiring inherited sample rows'\n                      WHEN 3 THEN 'computing statistics'\n                      WHEN 4 THEN 'computing extended statistics'\n                      WHEN 5 THEN 'finalizing analyze'\n                      END AS phase,"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_progress_vacuum",
+        "line": 1209,
+        "source": "CREATE VIEW pg_stat_progress_vacuum AS\n    SELECT\n        S.pid AS pid, S.datid AS datid, D.datname AS datname,\n        S.relid AS relid,\n        CASE S.param1 WHEN 0 THEN 'initializing'\n                      WHEN 1 THEN 'scanning heap'\n                      WHEN 2 THEN 'vacuuming indexes'\n                      WHEN 3 THEN 'vacuuming heap'\n                      WHEN 4 THEN 'cleaning up indexes'\n                      WHEN 5 THEN 'truncating heap'\n                      WHEN 6 THEN 'performing final cleanup'\n                      END AS phase,"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_progress_cluster",
+        "line": 1229,
+        "source": "CREATE VIEW pg_stat_progress_cluster AS\n    SELECT\n        S.pid AS pid,\n        S.datid AS datid,\n        D.datname AS datname,\n        S.relid AS relid,\n        CASE S.param1 WHEN 1 THEN 'CLUSTER'\n                      WHEN 2 THEN 'VACUUM FULL'\n                      END AS command,\n        CASE S.param2 WHEN 0 THEN 'initializing'\n                      WHEN 1 THEN 'seq scanning heap'\n                      WHEN 2 THEN 'index scanning heap'\n                      WHEN 3 THEN 'sorting tuples'\n                      WHEN 4 THEN 'writing new heap'"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_progress_create_index",
+        "line": 1256,
+        "source": "CREATE VIEW pg_stat_progress_create_index AS\n    SELECT\n        S.pid AS pid, S.datid AS datid, D.datname AS datname,\n        S.relid AS relid,\n        CAST(S.param7 AS oid) AS index_relid,\n        CASE S.param1 WHEN 1 THEN 'CREATE INDEX'\n                      WHEN 2 THEN 'CREATE INDEX CONCURRENTLY'\n                      WHEN 3 THEN 'REINDEX'\n                      WHEN 4 THEN 'REINDEX CONCURRENTLY'\n                      END AS command,\n        CASE S.param10 WHEN 0 THEN 'initializing'\n                       WHEN 1 THEN 'waiting for writers before build'"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_progress_basebackup",
+        "line": 1291,
+        "source": "CREATE VIEW pg_stat_progress_basebackup AS\n    SELECT\n        S.pid AS pid,\n        CASE S.param1 WHEN 0 THEN 'initializing'\n                      WHEN 1 THEN 'waiting for checkpoint to finish'\n                      WHEN 2 THEN 'estimating backup size'\n                      WHEN 3 THEN 'streaming database files'\n                      WHEN 4 THEN 'waiting for wal archiving to finish'\n                      WHEN 5 THEN 'transferring wal files'\n                      END AS phase,\n        CASE S.param2 WHEN -1 THEN NULL ELSE S.param2 END AS backup_total,"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_stat_progress_copy",
+        "line": 1308,
+        "source": "CREATE VIEW pg_stat_progress_copy AS\n    SELECT\n        S.pid AS pid, S.datid AS datid, D.datname AS datname,\n        S.relid AS relid,\n        CASE S.param5 WHEN 1 THEN 'COPY FROM'\n                      WHEN 2 THEN 'COPY TO'\n                      END AS command,\n        CASE S.param6 WHEN 1 THEN 'FILE'\n                      WHEN 2 THEN 'PROGRAM'\n                      WHEN 3 THEN 'PIPE'\n                      WHEN 4 THEN 'CALLBACK'\n                      END AS \"type\",\n        S.param1 AS bytes_processed,\n        S.param2 AS bytes_total,"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_replication_origin_status",
+        "line": 1352,
+        "source": "CREATE VIEW pg_replication_origin_status AS\n    SELECT *\n    FROM pg_show_replication_origin_status();"
+      },
+      {
+        "path": "src/backend/catalog/system_views.sql",
+        "name": "pg_wait_events",
+        "line": 1376,
+        "source": "CREATE VIEW pg_wait_events AS\n    SELECT * FROM pg_get_wait_events();"
+      }
+    ],
+    "queries": [
+      {
+        "q": "Получить список ролей с флагами привилегий и лимитом подключений, не раскрывая пароль.",
+        "expect": "src/backend/catalog/system_views.sql:pg_roles"
+      },
+      {
+        "q": "Где формируется массив идентификаторов участников группы из pg_auth_members?",
+        "expect": "src/backend/catalog/system_views.sql:pg_group"
+      },
+      {
+        "q": "Узнать, для каких ролей действуют ограничения строк таблицы и какие условия WITH CHECK применяются.",
+        "expect": "src/backend/catalog/system_views.sql:pg_policies"
+      },
+      {
+        "q": "Как получить текст правил переписывания запросов, исключив автоматическое правило _RETURN?",
+        "expect": "src/backend/catalog/system_views.sql:pg_rules"
+      },
+      {
+        "q": "Для обычных таблиц нужны владелец, табличное пространство и признак включённой row security.",
+        "expect": "src/backend/catalog/system_views.sql:pg_tables"
+      },
+      {
+        "q": "Which materialized views have not been populated yet, and what is their defining query?",
+        "expect": "src/backend/catalog/system_views.sql:pg_matviews"
+      },
+      {
+        "q": "Найти готовое выражение CREATE INDEX для уже существующего индекса по схеме и таблице.",
+        "expect": "src/backend/catalog/system_views.sql:pg_indexes"
+      },
+      {
+        "q": "Показать шаг генератора идентификаторов, его границы, цикл и размер кэша.",
+        "expect": "src/backend/catalog/system_views.sql:pg_sequences"
+      },
+      {
+        "q": "Где оптимизатор публикует долю NULL, гистограмму и самые частые значения отдельного столбца?",
+        "expect": "src/backend/catalog/system_views.sql:pg_stats"
+      },
+      {
+        "q": "Как просмотреть зависимости и совместную частоту комбинаций колонок из расширенной статистики?",
+        "expect": "src/backend/catalog/system_views.sql:pg_stats_ext"
+      },
+      {
+        "q": "Узнать, какие таблицы и фильтры строк включены в публикацию логической репликации.",
+        "expect": "src/backend/catalog/system_views.sql:pg_publication_tables"
+      },
+      {
+        "q": "Как увидеть тип блокировки, PID процесса и выдана ли блокировка сейчас?",
+        "expect": "src/backend/catalog/system_views.sql:pg_locks"
+      },
+      {
+        "q": "Какие именованные курсоры текущей сессии допускают прокрутку и переживают COMMIT?",
+        "expect": "src/backend/catalog/system_views.sql:pg_cursors"
+      },
+      {
+        "q": "Перед установкой расширения нужны доступные версии и список зависимостей каждой версии.",
+        "expect": "src/backend/catalog/system_views.sql:pg_available_extension_versions"
+      },
+      {
+        "q": "Как обнаружить забытые транзакции двухфазного коммита и время их подготовки?",
+        "expect": "src/backend/catalog/system_views.sql:pg_prepared_xacts"
+      },
+      {
+        "q": "Show SQL prepared in this session and the number of generic versus custom plans.",
+        "expect": "src/backend/catalog/system_views.sql:pg_prepared_statements"
+      },
+      {
+        "q": "Как получить метки безопасности объектов вместе с именем провайдера?",
+        "expect": "src/backend/catalog/system_views.sql:pg_seclabels"
+      },
+      {
+        "q": "Для параметра конфигурации нужны текущее значение, единицы, источник и необходимость рестарта.",
+        "expect": "src/backend/catalog/system_views.sql:pg_settings"
+      },
+      {
+        "q": "Почему строка из postgresql.conf не применена? Нужны файл, номер строки и сообщение об ошибке.",
+        "expect": "src/backend/catalog/system_views.sql:pg_file_settings"
+      },
+      {
+        "q": "Где посмотреть разобранные правила клиентской аутентификации, адреса и методы из pg_hba.conf?",
+        "expect": "src/backend/catalog/system_views.sql:pg_hba_file_rules"
+      },
+      {
+        "q": "Проверить сопоставление системного пользователя с ролью БД и ошибки в файле pg_ident.conf.",
+        "expect": "src/backend/catalog/system_views.sql:pg_ident_file_mappings"
+      },
+      {
+        "q": "Нужны полные имена часовых поясов с текущим UTC-смещением и флагом летнего времени.",
+        "expect": "src/backend/catalog/system_views.sql:pg_timezone_names"
+      },
+      {
+        "q": "Как из SQL узнать параметры сборки и каталоги установки запущенного PostgreSQL?",
+        "expect": "src/backend/catalog/system_views.sql:pg_config"
+      },
+      {
+        "q": "Какие области общей памяти сервера зарезервированы и сколько байтов им выделено?",
+        "expect": "src/backend/catalog/system_views.sql:pg_shmem_allocations"
+      },
+      {
+        "q": "Ищу дерево контекстов памяти текущего процесса с количеством свободных и занятых байтов.",
+        "expect": "src/backend/catalog/system_views.sql:pg_backend_memory_contexts"
+      },
+      {
+        "q": "Где для каждой таблицы собираются время последнего autovacuum и оценка мёртвых строк?",
+        "expect": "src/backend/catalog/system_views.sql:pg_stat_all_tables"
+      },
+      {
+        "q": "Показать только вставки и изменения текущей транзакции по всем таблицам, не накопительные счётчики.",
+        "expect": "src/backend/catalog/system_views.sql:pg_stat_xact_all_tables"
+      },
+      {
+        "q": "How many heap and TOAST blocks were read from disk versus served from cache per relation?",
+        "expect": "src/backend/catalog/system_views.sql:pg_statio_all_tables"
+      },
+      {
+        "q": "Как сравнить количество сканирований отдельных индексов и число извлечённых записей?",
+        "expect": "src/backend/catalog/system_views.sql:pg_stat_all_indexes"
+      },
+      {
+        "q": "Какие клиентские процессы сейчас выполняют запрос, сколько времени и чего ожидают?",
+        "expect": "src/backend/catalog/system_views.sql:pg_stat_activity"
+      },
+      {
+        "q": "Где на первичном сервере смотреть отставание записи, сброса на диск и применения WAL по репликам?",
+        "expect": "src/backend/catalog/system_views.sql:pg_stat_replication"
+      },
+      {
+        "q": "На резервном узле проверить состояние приёмника журналов и время последнего сообщения от отправителя.",
+        "expect": "src/backend/catalog/system_views.sql:pg_stat_wal_receiver"
+      },
+      {
+        "q": "Как понять, какой процесс обслуживает подписку и до какой LSN он получил изменения?",
+        "expect": "src/backend/catalog/system_views.sql:pg_stat_subscription"
+      },
+      {
+        "q": "Проверить версию TLS, шифр и сведения о клиентском сертификате для каждого соединения.",
+        "expect": "src/backend/catalog/system_views.sql:pg_stat_ssl"
+      },
+      {
+        "q": "Какой слот удерживает старый WAL? Нужны restart_lsn, активность и доступный запас места.",
+        "expect": "src/backend/catalog/system_views.sql:pg_replication_slots"
+      },
+      {
+        "q": "Найти число откатов, временных файлов и взаимоблокировок в разрезе баз данных.",
+        "expect": "src/backend/catalog/system_views.sql:pg_stat_database"
+      },
+      {
+        "q": "Из-за чего на реплике отменяются запросы: старые снимки, блокировки или удержание буфера?",
+        "expect": "src/backend/catalog/system_views.sql:pg_stat_database_conflicts"
+      },
+      {
+        "q": "Выявить дорогие пользовательские функции по числу вызовов, собственному и полному времени.",
+        "expect": "src/backend/catalog/system_views.sql:pg_stat_user_functions"
+      },
+      {
+        "q": "Диагностировать сбой архивации журнала: какой сегмент не ушёл и когда это произошло?",
+        "expect": "src/backend/catalog/system_views.sql:pg_stat_archiver"
+      },
+      {
+        "q": "Как часто фоновый процесс записи достигал ограничения на число очищенных буферов?",
+        "expect": "src/backend/catalog/system_views.sql:pg_stat_bgwriter"
+      },
+      {
+        "q": "Compare scheduled and requested checkpoints and the time spent synchronizing files.",
+        "expect": "src/backend/catalog/system_views.sql:pg_stat_checkpointer"
+      },
+      {
+        "q": "Сравнить объём операций чтения и вытеснения буферов по типам процессов и контексту ввода-вывода.",
+        "expect": "src/backend/catalog/system_views.sql:pg_stat_io"
+      },
+      {
+        "q": "Сколько байт журнала и полных образов страниц сгенерировал весь кластер?",
+        "expect": "src/backend/catalog/system_views.sql:pg_stat_wal"
+      },
+      {
+        "q": "Отследить, сколько блоков уже просмотрено при выборке данных для ANALYZE.",
+        "expect": "src/backend/catalog/system_views.sql:pg_stat_progress_analyze"
+      },
+      {
+        "q": "Сколько блоков кучи уже очищено и какую фазу проходит VACUUM?",
+        "expect": "src/backend/catalog/system_views.sql:pg_stat_progress_vacuum"
+      },
+      {
+        "q": "Почему построение индекса ещё не завершено и сколько блоков уже обработано?",
+        "expect": "src/backend/catalog/system_views.sql:pg_stat_progress_create_index"
+      },
+      {
+        "q": "Как следить за объёмом переданных данных и количеством табличных пространств резервной копии?",
+        "expect": "src/backend/catalog/system_views.sql:pg_stat_progress_basebackup"
+      },
+      {
+        "q": "Показать число строк и байтов, уже обработанных выполняющимся COPY.",
+        "expect": "src/backend/catalog/system_views.sql:pg_stat_progress_copy"
+      },
+      {
+        "q": "Сопоставить локальную и удалённую LSN для отслеживаемых источников репликации.",
+        "expect": "src/backend/catalog/system_views.sql:pg_replication_origin_status"
+      },
+      {
+        "q": "Где найти текстовое объяснение имени события ожидания и его категории?",
+        "expect": "src/backend/catalog/system_views.sql:pg_wait_events"
+      }
+    ]
+  }
+}

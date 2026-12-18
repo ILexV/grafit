@@ -39,8 +39,10 @@ export function Screen() { return useZoomPan(); }
              _node('hook', 'ui.tsx', 'useZoomPan()', 3), _node('screen', 'ui.tsx', 'Screen()', 7)]
     links = [{'source': 'screen', 'target': 'hook', 'relation': 'calls', 'weight': 0.9}]
     enrich.augment(tmp_path, nodes, links)
-    assert links == [{'source': 'screen', 'target': 'hook', 'relation': 'calls_ts', 'weight': 0.9},
-                     {'source': 'hook', 'target': 'zoom', 'relation': 'calls_ts'}]
+    assert [e for e in links if e['relation'].startswith('calls')] == [
+        {'source': 'screen', 'target': 'hook', 'relation': 'calls_ts', 'weight': 0.9},
+        {'source': 'hook', 'target': 'zoom', 'relation': 'calls_ts'}]
+    assert {'source': 'screen', 'target': 'hook', 'relation': 'uses_hook'} in links
 
 
 def test_typed_injection_dispatch_and_handler_confidence(tmp_path, compiler):
@@ -123,9 +125,12 @@ def hidden(): pass`;
     links = []
     enrich.augment(tmp_path, nodes, links)
     enrich.augment(tmp_path, nodes, links)
-    embedded = {n['label']: n for n in nodes[1:]}
-    assert len(links) == len(nodes) - 1 == len(embedded) == 5
-    assert all(e['source'] == 'office' and e['relation'] == 'contains' for e in links)
+    embedded = {n['label']: n for n in nodes if n.get('embedded_language')}
+    assert len({n['id'] for n in nodes}) == len(nodes)
+    assert len({(e['source'], e['target'], e['relation']) for e in links}) == len(links)
+    assert {e['target'] for e in links if e['source'] == 'office' and e['relation'] == 'contains'} == {
+        n['id'] for n in embedded.values()}
+    assert any(e['relation'] == 'reads_table' and e['target'] == 'sql:table:customers' for e in links)
     assert {name: (n['embedded_language'], n['source_location']) for name, n in embedded.items()} == {
         'asks_for_input()': ('Python', 'L5-L6'), 'check()': ('Python', 'L8-L8'),
         'SQL SELECT customers': ('SQL', 'L9-L10'), 'HTML <main>': ('HTML', 'L11-L11'),

@@ -356,11 +356,13 @@ name = "grafit-mcp"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "cryptography" },
     { name = "falkordb" },
     { name = "fastembed" },
     { name = "mcp" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "tokenizers" },
 ]
 
 [package.optional-dependencies]
@@ -370,11 +372,13 @@ test = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = ">=3.4" },
     { name = "falkordb", specifier = ">=1.0" },
     { name = "fastembed", specifier = "==0.8.0" },
     { name = "mcp", specifier = ">=1.0" },
     { name = "numpy", specifier = ">=1.21" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=7" },
+    { name = "tokenizers", specifier = ">=0.15" },
 ]
 provides-extras = ["rerank", "test"]
 

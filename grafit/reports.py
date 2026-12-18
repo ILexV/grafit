@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -11,7 +12,7 @@ from . import common, nav, search
 
 
 def confidence(rel: str) -> str:
-    return 'compiler' if rel == 'calls_ts' else common.relation_kind(rel)
+    return 'compiler' if rel in ('calls_ts', 'calls_roslyn') else common.relation_kind(rel)
 
 
 def neighbors(graph, node_id, limit):
@@ -66,7 +67,7 @@ def patterns(graph, rows, limit):
             if e['direction'] != 'out' or e['relation'] not in nav.DEPENDENCY_RELS:
                 continue
             if e['file'] and not common.is_generic(e['label']):
-                rel = 'calls' if e['relation'] == 'calls_ts' else e['relation']
+                rel = 'calls' if e['relation'] in nav.CALL_RELS else e['relation']
                 groups[rel, e['label'], e['file']][sf] = r
         parent = Path(sf).parent.as_posix()
         groups['directory', parent, ''][sf] = r
@@ -81,39 +82,78 @@ def compact(data):
     return json.dumps(data, ensure_ascii=False, separators=(',', ':'))
 
 
-def context(items, freshness, token_budget):
-    """Лимит в байтах UTF-8 — верхняя оценка числа токенов byte-level BPE, без сетевой обёртки."""
+@lru_cache(maxsize=1)
+def _tokenizer(path, mtime):
+    # Только доверенный локальный файл оператора, без сетевых запросов и путей из MCP.
+    from tokenizers import Tokenizer
+    encoder = Tokenizer.from_file(path)
+    encoder.no_truncation()
+    encoder.no_padding()
+    return encoder
+
+
+def context(items, freshness, token_budget, *, detail='full', seen=()):
+    """Проверяем сериализованный JSON целиком: BPE объединяет токены на границах полей."""
     if not 128 <= token_budget <= 64000:
         raise ValueError('token_budget: 128…64000')
-    result = {'items': [], 'truncated': False}
-    size = lambda x: len(compact(x).encode('utf-8'))
-    if size(freshness) < token_budget // 4:
-        result['freshness'] = freshness
-    else:
-        result['truncated'] = True
-    # Сначала имена и пути всех кандидатов, затем детали в порядке полезности.
-    used = size(result)
+    path = os.environ.get('GRAFIT_TOKENIZER')
+    encoder = _tokenizer(path, os.stat(path).st_mtime_ns) if path else None
+    result = {'items': [], 'truncated': False, 'budget_unit': 'tokens' if encoder else 'bytes'}
+
+    def fits(data=None):
+        if data is None:
+            data = compact(result)
+        return (len(encoder.encode(data, add_special_tokens=False).ids) if encoder
+                else len(data.encode('utf-8'))) <= token_budget
+
+    details = ('risk', 'tests', 'contracts', 'neighbors', 'snippet', 'reasons')
+    known = set(seen)
     accepted = []
     for row in items:
-        core = {k: row[k] for k in ('project', 'file', 'location', 'label', 'changed')}
-        cost = size(core) + 1
-        if used + cost > token_budget:
-            result['truncated'] = True
+        core = {k: row[k] for k in ('project', 'file', 'location', 'label', 'changed', 'node_id')}
+        fields = {key: row[key] for key in details if row.get(key)}
+        digest = hashlib.sha256(compact([detail, core, fields]).encode()).hexdigest()[:24]
+        if digest in known:
+            result['unchanged'] = result.get('unchanged', 0) + 1
             continue
-        result['items'].append(core)
-        accepted.append((row, core))
-        used += cost
-    for key in ('risk', 'tests', 'neighbors', 'contracts', 'snippet', 'reasons', 'node_id'):
-        for row, core in accepted:
-            if not row.get(key):
+        accepted.append((core, fields, digest))
+    result['items'] = [c for c, _, _ in accepted]
+    # Наиболее частый случай: одна токенизация всего ответа вместо одной на каждое поле.
+    result['freshness'] = freshness
+    for core, fields, digest in accepted:
+        core.update(fields)
+        core['ref'] = digest
+    full = compact(result)
+    if fits(full):
+        return full
+    del result['freshness']
+    for core, fields, _ in accepted:
+        del core['ref']
+        for key in fields:
+            del core[key]
+    if not fits():
+        result['truncated'] = True
+        while accepted and not fits():
+            accepted.pop()
+            result['items'].pop()
+    result['freshness'] = freshness
+    if not fits():
+        del result['freshness']
+        result['truncated'] = True
+    for key in (*details, 'ref'):
+        for core, fields, digest in accepted:
+            if key == 'ref':
+                # Не подавляем в следующем запросе сведения, которые клиент ещё не получил.
+                if not fields.keys() <= core.keys():
+                    continue
+                core[key] = digest
+            elif key in fields:
+                core[key] = fields[key]
+            else:
                 continue
-            value = row[key]
-            cost = size({key: value}) - 1
-            if used + cost > token_budget:
+            if not fits():
+                del core[key]
                 result['truncated'] = True
-                continue
-            core[key] = value
-            used += cost
     return compact(result)
 
 

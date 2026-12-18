@@ -15,13 +15,17 @@ import re
 from . import common
 
 # Зависимостные рёбра: A -rel-> B означает «A зависит от B».
-CALL_RELS = {"calls_ts", "calls"}
-DEPENDENCY_RELS = CALL_RELS | {"calls_inferred", "references", "imports", "imports_from",
-                              "re_exports", "implements", "inherits"}
+CALL_RELS = {"calls_ts", "calls_roslyn", "calls"}
+_DOMAIN = common.DOTNET_RELATIONS | {r + "_inferred" for r in common.DOTNET_RELATIONS} | {
+    "renders", "uses_hook", "subscribes_to", "selects_state", "reads_state", "writes_state",
+    "reads_table", "writes_table", "reads_column", "writes_column",
+}
+DEPENDENCY_RELS = CALL_RELS | _DOMAIN | {"calls_inferred", "references", "imports", "imports_from",
+                                        "re_exports", "implements", "inherits"}
 # Контейнер → член (определение/вложенность).
 CONTAINMENT_RELS = {"contains", "method", "defines"}
 # Следование потоку вперёд (references шумные — opt-in отдельно).
-FLOW_RELS = CALL_RELS | {"calls_inferred", "method", "contains"}
+FLOW_RELS = CALL_RELS | _DOMAIN | {"calls_inferred", "method", "contains", "may_rerender"}
 # Выводные связи (по смыслу/LLM) — по умолчанию вне impact/trace.
 SOFT_RELS = {"conceptually_related_to", "semantically_similar_to", "shares_data_with", "rationale_for"}
 
@@ -177,7 +181,7 @@ def _hop_query(direction: str) -> str:
 
 
 # При нескольких рёбрах к одному узлу не теряем более сильное свидетельство.
-_EDGE_ORDER = {"calls_ts": 0, "calls": 1, "references": 2, "imports": 3, "imports_from": 4,
+_EDGE_ORDER = {"calls_ts": 0, "calls_roslyn": 0, "calls": 1, "references": 2, "imports": 3, "imports_from": 4,
                "calls_inferred": 9}
 
 
@@ -345,6 +349,8 @@ def resolved_hdr(name: str, verb: str, r: dict) -> str:
 
 
 def _mark(rel: str):
+    if rel == "calls_roslyn":
+        return "─", " (подтверждено Roslyn)"
     if rel == "calls_ts":
         return "─", " (подтверждено компилятором TypeScript)"
     if rel == "calls":
