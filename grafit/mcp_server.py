@@ -10,7 +10,7 @@ GRAFIT_TOOLS = all (по умолч.) | core (без редких) | списо�
 GRAFIT_MCP_REFRESH=0 — не запускать фоновый `grafit refresh` своего проекта при старте.
 """
 from __future__ import annotations
-import contextvars, functools, json, os, re, time
+import contextvars, functools, json, os, re, sys, time
 from pathlib import Path
 from . import assist, common, contracts, dupes, flow, insights, nav, reports, search, telemetry
 
@@ -192,7 +192,9 @@ RARE_TOOLS = {"grafit_list_projects", "grafit_find_path", "grafit_dead_code", "g
               "grafit_health", "grafit_history", "grafit_feedback", "grafit_patterns", "grafit_batch"}
 RARE_TOOLS.update({"grafit_orchestrate", "grafit_usage", "grafit_related_changes",
                    "grafit_explain_feature", "grafit_conventions", "grafit_data_flow"})
-_SHARED = set("search context find_existing explain impact tests risk contracts list_projects status".split())
+WRITE_TOOLS = {"grafit_feedback", "grafit_confirm"}
+RARE_TOOLS.update({"grafit_architecture_check", "grafit_assess", "grafit_confirm"})
+_SHARED = set("search context resume preflight find_existing explain impact tests risk contracts list_projects status".split())
 _PROFILES = {
     "planner": _SHARED | set("change_plan conventions patterns data_flow explain_feature architecture related_changes".split()),
     "implementer": _SHARED | set("similar conventions patterns data_flow trace review_diff test_selection breaking_changes".split()),
@@ -200,6 +202,9 @@ _PROFILES = {
     "tester": _SHARED | set("review_diff test_selection breaking_changes trace data_flow".split()),
     "orchestrator": _SHARED | set("orchestrate usage health architecture change_plan breaking_changes data_flow".split()),
 }
+for _profile in ("planner", "implementer", "reviewer", "orchestrator"):
+    _PROFILES[_profile].add("architecture_check")
+_PROFILES["reviewer"].add("assess")
 _TOOLS = {}
 
 
@@ -227,6 +232,11 @@ grafit — граф кода проекта с поиском ПО СМЫСЛУ 
 модели, имена непредсказуемы — grep по тексту не находит, grafit находит по смыслу (синонимы,
 RU/EN, опечатки, другое название).
 • Для задачи — grafit_context(detail="outline"), затем evidence/full; передай полученные ref в seen.
+  Для передачи карты используй session и grafit_resume в тех же проектах. delta — что изменилось.
+  grafit_preflight(action="create"|"modify") объединяет проверки перед написанием/правкой кода.
+  grafit_architecture_check: поля, настройки, фоновые задачи, SQL, границы, устаревшие диаграммы.
+  В grafit_search передай ошибку/stack trace без секретов, exclude — нежелательные слои/пути.
+  Сигналы переиспользования — гипотезы. grafit_confirm и grafit_feedback — только по явной оценке.
   План и потребители — grafit_change_plan; примеры и отклонения — grafit_conventions.
 • Для ревью — grafit_review_diff от базы задачи, проверяй next_offset. grafit_test_selection
   выбирает проверки по графу, но не доказывает покрытие. grafit_breaking_changes — контракты.
@@ -294,8 +304,10 @@ def _empty_answer(fr, name, question, kind, res) -> str | None:
                 f"{res['filtered_out']} ближайших узлов — другого вида (доки/тесты/генерёнка). "
                 f"Повтори с kind=all или переформулируй.")
     top = res["rows"][0]
-    return (f"{fr.line}\n[{name}] {question}\nничего похожего (лучший score "
-            f"{1 - res['best_dist']:.3f} ниже порога {1 - search.NONE_DIST:.3f}). Ближайшее — "
+    dist = top[7]
+    threshold = res.get("strategy", {}).get("thresholds", {}).get("none", search.NONE_DIST)
+    reason = "" if dist is None else f" (score лидера {1 - dist:.3f}, порог {1 - threshold:.3f})"
+    return (f"{fr.line}\n[{name}] {question}\nничего похожего{reason}. Ближайшее — "
             f"{top[1]} ({top[3]}:{top[4]}), скорее всего не то. По этой формулировке не найдено — "
             f"это не доказывает, что кода нет: переформулируй (синонимы, по-английски, имя "
             f"вероятной функции) или проверь grep'ом по точному имени.")
@@ -311,22 +323,33 @@ def _scope(project, projects):
     return list(dict.fromkeys(common.graph_name(p) for p in projects))
 
 
-def _lookup(question, project, projects, k, kind, offset, snippet, neighbors):
+def _lookup(question, project, projects, k, kind, offset, snippet, neighbors, **options):
+    from . import discovery, signals
     if not question.strip() or not 1 <= k <= 100 or not 0 <= offset <= 1000 or not 0 <= neighbors <= 50:
         raise ValueError("Нужен запрос; k: 1…100, offset: 0…1000, neighbors: 0…50")
     if kind not in ("prod", "code", "tests", "docs", "backend", "frontend", "all"):
         raise ValueError(f"Неизвестный kind: {kind}")
     scope = _scope(project, projects)
-    vec, cfg = _embed(question)
+    cfg = common.load_config() or {}
+
+    @functools.lru_cache(maxsize=8)
+    def embed(text):
+        vector, current = _embed(text)
+        common.check_vectors("query", cfg, current)
+        return vector
+
     candidates, sources, graphs = [], {}, {}
     for p in scope:
         graph, name = _graph(p or None)
         graphs[name] = graph
         fr = _Fresh(name, p or None)
-        res = search.search_ex(graph, vec, question, k=offset + k + 1, kind=kind, project=name,
-                               config=cfg, freshness=fr.data, endpoint=(HOST, PORT))
+        common.check_vectors(name, cfg, fr.data.get("graph") or {})
+        res = discovery.lookup(graph, name, question, embed=embed, k=k, offset=offset, kind=kind,
+                               config=cfg, freshness=fr.data, endpoint=(HOST, PORT), **options)
         empty = _empty_answer(fr, name, question, kind, res)
         sources[name] = {"freshness": fr.line, "verdict": _verdict(res)}
+        if res.get("strategy"):
+            sources[name]["strategy"] = res["strategy"]
         if empty:
             sources[name]["message"] = empty
             continue
@@ -340,6 +363,11 @@ def _lookup(question, project, projects, k, kind, offset, snippet, neighbors):
         candidates.sort(key=lambda r: (-r[0], r[1], r[2]["project"]))
     result = reports.page([r[2] for r in candidates], offset, k)
     result["sources"] = sources
+    if result["next_offset"] is not None and result["next_offset"] > 1000:
+        result["next_offset"] = None
+        result["truncated"] = True
+    for name in graphs:
+        signals.observe(name, question, result["items"])
     cache = {}
     for item in result["items"]:
         name = item["project"]
@@ -399,24 +427,30 @@ def _present(result, question, kind, output, existing=False):
 @_tool
 def grafit_search(question: str, k: int = 8, project: str = "", kind: str = "prod",
                   snippet: bool = False, neighbors: int = 3, output: str = "text",
-                  offset: int = 0, projects: list[str] | None = None) -> str:
-    """Где реализовано X — «где проверяется доступ к филиалу». Гибридный поиск по описанию
-    и именам. kind: prod|code|tests|docs|frontend|backend|all. output: text|compact|json.
-    projects: до 8 графов вместо project. Страница: offset, k. Пусто ≠ кода нет."""
+                  offset: int = 0, projects: list[str] | None = None,
+                  exclude: list[str] | None = None, rewrite: bool = True,
+                  rerank: str = "auto", language: str = "") -> str:
+    """Где реализовано X — «где проверяется доступ к филиалу». Текст, имя, ошибка или stack trace.
+    kind: prod|code|tests|docs|frontend|backend|all. exclude — слои или пути. output: text|compact|json.
+    projects: до 8 графов вместо project. offset,k — страница. rewrite — переформулировать слабый запрос.
+    rerank: auto|off|on. Пусто ≠ кода нет."""
     result = _lookup(question, project, projects, k, kind, offset,
-                     snippet and output != "compact", 0 if output == "compact" else neighbors)
+                     snippet and output != "compact", 0 if output == "compact" else neighbors,
+                     exclude=exclude or (), rewrite=rewrite, rerank=rerank, language=language)
     return _present(result, question, kind, output)
 
 
 @_tool
 def grafit_find_existing(description: str, k: int = 8, project: str = "", kind: str = "auto",
                          file: str = "", output: str = "text", offset: int = 0,
-                         projects: list[str] | None = None) -> str:
+                         projects: list[str] | None = None, exclude: list[str] | None = None,
+                         rewrite: bool = True, rerank: str = "auto", language: str = "") -> str:
     """Перед написанием кода найди реализацию по назначению и ключевым словам по-английски. file — куда пишешь код:
     kind=auto подберёт область. output: text|compact|json. projects — явный список графов."""
     if kind == "auto":
         kind = dupes.auto_kind(file) if file else "prod"
-    result = _lookup(description, project, projects, k, kind, offset, output != "compact", 0)
+    result = _lookup(description, project, projects, k, kind, offset, output != "compact", 0,
+                     exclude=exclude or (), rewrite=rewrite, rerank=rerank, language=language)
     return _present(result, description, kind, output, existing=True)
 
 
@@ -556,6 +590,8 @@ def grafit_similar(symbol: str = "", project: str = "", file: str = "", base: st
     rel = (os.path.relpath(os.path.abspath(file), root) if os.path.isabs(file) else file) if file else ""
     if file and not common.source_path(root, rel):
         raise ValueError("Файл вне доступной области проекта")
+    if file:
+        common.check_vectors(name, common.load_config() or {}, common.load_meta().get(name) or {})
     if base.startswith("-"):
         raise ValueError("Ожидается git-ревизия")
     if output in ("json", "compact"):
@@ -707,9 +743,10 @@ def grafit_review_diff(base: str = "HEAD", project: str = "", mode: str = "workt
     Изменения зависимостей, циклы, сигнатуры и тесты. scope и spec — относительные пути
     к маскам и ТЗ. Следующая страница — next_offset."""
     graph, name = _graph(project or None)
-    return {"project": name, "freshness": _fresh(name, project or None),
-            **insights.review_diff(graph, Path(_root(name)), base, mode=mode, head=head,
-                                   offset=offset, limit=limit, scope=scope, spec=spec)}
+    root = Path(_root(name))
+    result = insights.review_diff(graph, root, base, mode=mode, head=head, project=name,
+                                  offset=offset, limit=limit, scope=scope, spec=spec)
+    return {"project": name, "freshness": _fresh(name, project or None), **result}
 
 
 @_tool
@@ -764,10 +801,12 @@ def grafit_patterns(question: str, project: str = "", limit: int = 5) -> dict:
 @_tool
 def grafit_context(question: str, project: str = "", token_budget: int = 4000,
                    projects: list[str] | None = None, k: int = 4, detail: str = "full",
-                   seen: list[str] | None = None) -> str:
+                   seen: list[str] | None = None, session: str = "", role: str = "",
+                   model: str = "", compact: bool = False, delta: bool = False) -> str:
     """JSON: outline — карта, evidence — связи/риски/тесты, full — ещё и код.
-    В seen передавай ref уже полученных элементов. Бюджет 128…64000: токены при настроенном
-    GRAFIT_TOKENIZER, иначе байты UTF-8. Для нескольких проектов укажи projects вместо project."""
+    В seen передавай ref. Бюджет 128…64000: токены с локальным токенизатором модели, иначе байты UTF-8.
+    session — карта для передачи через grafit_resume, delta — только изменения. role: planner,
+    implementer, reviewer, tester. model — модель клиента, compact — таблица повторяющихся строк."""
     if not 128 <= token_budget <= 64000 or not 1 <= k <= 10:
         raise ValueError("token_budget: 128…64000; k: 1…10")
     if detail not in ("outline", "evidence", "full") or len(seen or ()) > 256:
@@ -798,7 +837,46 @@ def grafit_context(question: str, project: str = "", token_budget: int = 4000,
                 if related:
                     row["contracts"] = related[:5]
     _stat_set(project=",".join(result["sources"]))
-    return reports.context(items, result["sources"], token_budget, detail=detail, seen=seen or ())
+    from . import research
+    if not model:
+        try:
+            meta = mcp.get_context().request_context.meta
+        except ValueError:  # CLI и встроенные вызовы не имеют MCP request context.
+            meta = None
+        hints = getattr(meta, "model_extra", None) or {}
+        value = hints.get("grafit/model") or hints.get("model")
+        if isinstance(value, str) and len(value) <= 192 and re.fullmatch(r"[\w][\w.-]*(?:/[\w][\w.-]*)?", value):
+            model = value
+    return research.context(items, result["sources"], token_budget, detail=detail, seen=seen or (),
+                            session=session, role=role, model=model, compact=compact, delta=delta)
+
+
+@_tool
+def grafit_resume(session: str, project: str = "", projects: list[str] | None = None) -> dict:
+    """Продолжить исследование: передай session из grafit_context и те же проекты."""
+    from . import research
+    return research.resume(session, [common.graph_name(p or None) for p in _scope(project, projects)])
+
+
+@_tool
+def grafit_preflight(action: str, project: str = "", description: str = "", symbol: str = "",
+                     file: str = "", role: str = "") -> dict:
+    """До создания: action=create, description, file — аналоги и соглашения. До изменения:
+    action=modify, symbol — потребители, тесты, риски и контракты. role — роль агента."""
+    from . import research
+    return research.preflight(sys.modules[__name__], action, project, description=description,
+                              symbol=symbol, file=file, role=role)
+
+
+@_tool
+def grafit_architecture_check(project: str = "", projects: list[str] | None = None, query: str = "",
+                              kinds: list[str] | None = None, rules: list[dict] | None = None,
+                              diagrams: list[str] | None = None, offset: int = 0, limit: int = 100) -> dict:
+    """Проверить архитектуру по файлам. kinds: fields, config, jobs, sql, boundaries, diagrams.
+    rules: запреты [{name,from,to}] с масками. diagrams: маски схем внутри проекта. Сверяй гипотезы."""
+    from . import architecture_checks
+    return architecture_checks.analyze(_workspace(project, projects), query=query, kinds=kinds,
+                                       rules=rules, diagrams=diagrams, offset=offset, limit=limit)
 
 
 def _workspace(project, projects):
@@ -890,9 +968,10 @@ def grafit_conventions(question: str, project: str = "", limit: int = 8) -> dict
 def grafit_data_flow(source: str, project: str = "", projects: list[str] | None = None,
                      reverse: bool = False, hops: int = 4, limit: int = 60) -> dict:
     """Откуда приходят и куда попадают данные: вызовы, состояние, SQL, межпроектные контракты.
-    source — точный селектор в первом графе. reverse — обратное направление. Статические гипотезы."""
+    source — точный селектор в первом графе или field:OrderDto.Total (поле, без БД).
+    reverse — обратное направление. Статические гипотезы."""
     roots = _workspace(project, projects)
-    graphs = _workspace_graphs(roots, required=True)
+    graphs = {} if source.startswith("field:") else _workspace_graphs(roots, required=True)
     return flow.trace(graphs, roots, next(iter(roots)), source, reverse=reverse, hops=hops, limit=limit)
 
 
@@ -950,6 +1029,30 @@ def grafit_feedback(question: str, node_id: str, useful: bool, project: str = ""
     return reports.feedback(name, question, node_id, useful)
 
 
+@_tool
+def grafit_assess(project: str = "", base: str = "HEAD", duplicates: bool = False,
+                  limit: int = 30) -> dict:
+    """Проверить признаки переиспользования в diff. duplicates=True — оценить возможные ложные дубли.
+    Это косвенные сигналы, не оценки пользователя."""
+    from . import signals
+    if not 1 <= limit <= 100:
+        raise ValueError("limit: 1…100")
+    name = common.graph_name(project or None)
+    pairs = None
+    if duplicates:
+        graph, name = _graph(name)
+        pairs = dupes.duplicate_pairs(graph, kind="prod", threshold=0.06)
+    return signals.assess(name, Path(_root(name)), pairs=pairs, base=base, limit=limit)
+
+
+@_tool
+def grafit_confirm(confirmation_id: str, useful: bool, project: str = "") -> dict:
+    """Явно подтвердить или отклонить переиспользование/дубль по id из grafit_assess.
+    Только по указанию пользователя. Не вызывай автоматически."""
+    from . import signals
+    return signals.confirm(common.graph_name(project or None), confirmation_id, useful)
+
+
 @functools.lru_cache(maxsize=32)
 def _validated(fn):
     from pydantic import validate_call
@@ -966,7 +1069,7 @@ def grafit_batch(calls: list[dict]) -> dict:
     for call in calls:
         name = "grafit_" + str(call.get("tool", "")).removeprefix("grafit_")
         args = call.get("arguments", {})
-        if name not in _TOOLS or name in ("grafit_batch", "grafit_feedback") or not isinstance(args, dict):
+        if name not in _TOOLS or name == "grafit_batch" or name in WRITE_TOOLS or not isinstance(args, dict):
             results.append({"tool": name, "error": "Недоступный инструмент или неверные arguments"})
             continue
         try:

@@ -17,14 +17,58 @@ MCP-клиенте.
 - **Общий сервис эмбеддингов** (`grafit-embed`): модель грузится в RAM один раз и отвечает
   всем агентам/процессам по HTTP — нет N×копий модели в памяти.
 - Eval-харнесс (recall@k, MRR) для измеримой настройки.
-- Локально и бесплатно (FalkorDB SSPL self-host, эмбеддинги на CPU).
+- Собственная веб-панель `grafit ui`, HTTP API и SSE для внешних оркестраторов.
+- Локальный запуск FalkorDB (SSPL self-host), эмбеддинги на CPU или GPU.
 
 ## Установка
 ```bash
 uv tool install grafit-mcp           # или: pipx install grafit-mcp
 uv tool install graphifyy            # экстрактор графа (нужен для `grafit load`)
 ```
-Требуется Python 3.10–3.13 и Docker.
+Требуется Python 3.10–3.13. Для установки из этой рабочей копии вместо пакета из
+реестра используйте `uv tool install .` в корне Grafit. На новом компьютере:
+
+```bash
+grafit hardware
+cd /path/to/your/project
+grafit setup                         # мастер, подтверждение перед записью
+grafit doctor --json
+```
+
+Для автоматизации: `grafit init . --client claude --client omp --backend docker`
+покажет план; добавьте `--apply` для подключения, запуска служб и индексации.
+`grafit setup --client opencode --client codex` без выбора backend использует существующие
+службы. `--no-index` и `--no-instructions` отключают отдельные шаги.
+`grafit instructions .` показывает обновление управляемых блоков под стек проекта,
+`--apply` применяет план. Изменённый вручную блок требует ручного слияния.
+Настройка не подтверждает доверие проекту в клиенте за пользователя.
+
+**Без Docker.** Для Linux x86-64/arm64 и macOS Apple Silicon используйте Python 3.12–3.13,
+`uv tool install 'grafit-mcp[native]'` (из checkout — `uv tool install '.[native]'`).
+Затем `grafit native install`, `grafit native start`, `grafit init . --client claude --apply`.
+Вместо поставляемых двоичных файлов можно указать `GRAFIT_REDIS_SERVER` и
+`GRAFIT_FALKOR_MODULE`. `grafit native status` и `grafit native stop` — управление процессами.
+Не запускайте нативный и контейнерный серверы на одних портах.
+
+**Без сети.** Заранее установите пакеты, graphify и нужные компиляторы, загрузите образы
+при использовании Docker. Выполните `grafit offline prepare` (можно `--no-rerank`),
+затем `grafit offline enable` — повторная проверка моделей из локального кэша.
+`grafit offline status` / `grafit offline disable` управляют режимом. `GRAFIT_OFFLINE=1`
+принудительно включает его. Это ограничение Grafit, не сетевая песочница сторонних программ.
+
+### Обслуживание
+
+- `grafit doctor` проверяет службы, установку, доступность моделей и индексов.
+- `grafit backup /private/grafit.zip` сохраняет настройки и индексы. Для одних настроек —
+  `--config-only`. Архив **не зашифрован**, содержит данные кода и пути; храните его закрытым.
+  Восстанавливайте только собственные доверенные архивы через `grafit restore /private/grafit.zip`.
+- `grafit update` — обновление пакета, контейнеров и управляемых инструкций. Есть
+  `--package-only`, `--containers-only`, `--skip-instructions`. Редактируемую копию обновляйте из Git.
+- `grafit migrate [--graph имя]` перестраивает несовместимые индексы; `grafit repair`
+  восстанавливает повреждённые настройки и индексы (`--config-only` — без БД).
+- `grafit uninstall` по умолчанию оставляет данные. `--purge` удаляет их.
+- `restore`, `update`, `migrate`, `repair` и `uninstall` по умолчанию показывают план.
+  **`--apply` выполняет изменения.** До замены модели, обновления или удаления сделайте резервную копию.
 
 ## Быстрый старт
 ```bash
@@ -61,69 +105,32 @@ grafit list                          # графы проектов в инста
 - Сменить модель: `grafit up --rebuild-embed --embed-model <name>` (затем перезалить
   проекты тем же `--model`, чтобы индекс совпал). Пропустить сервис: `grafit up --no-embed`.
 
-### Агенту установки: эмбеддинги на видеокарте NVIDIA
-На новой машине **сначала проверь оборудование**. Вариант ниже — Linux x86-64,
-Docker и NVIDIA с поддержкой CUDA 12.6. В виртуальной машине нужен проброс GPU.
-Без совместимой карты (включая AMD и Apple Silicon) оставь штатный `grafit up` на CPU.
-GPU ускоряет расчёт эмбеддингов, не Graphify, Roslyn или FalkorDB.
+### Агенту установки: ускорение и лимиты
 
-1. Установи драйвер и [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html),
-   настрой runtime Docker. Проверь **обе** команды до установки Grafit:
+1. `grafit hardware` покажет доступные устройства и провайдеры. Проверьте, что GPU доступен
+   именно из нужного окружения. Для NVIDIA в Docker нужны драйвер и NVIDIA Container Toolkit;
+   для AMD — совместимый ROCm, `/dev/kfd` и `/dev/dri`. На Apple Silicon используется
+   нативный CoreML при доступном провайдере, не GPU Linux-контейнера.
+2. `grafit up --gpu auto` выбирает доступный вариант с запасным CPU. Можно явно указать
+   `--gpu cpu|nvidia|amd|apple`. Пример ограничения ресурсов:
+   `grafit up --gpu nvidia --threads 4 --batch-size 16 --ram-mb 8192 --vram-mb 4096`.
+   Нули — автоматический выбор; VRAM ограничивается возможностями провайдера.
+   Менять Dockerfile вручную не нужно. При переходе со старого ручного запуска сначала
+   освободите порт 6401. `grafit up` может пересоздать контейнер эмбеддингов.
+3. Проверьте `curl -fsS http://127.0.0.1:6401/health` и реальный провайдер после запроса.
+   Обнаружение видеокарты само по себе не доказывает, что модель выполняется на GPU.
+   Для сравнения хранения FP32/FP16/int8 и потери качества используйте
+   `grafit vector-bench --graph имя --limit 512` или `--input vectors.npy`.
+   Это измерение на выборке, а не изменение формата рабочего индекса.
 
-   ```bash
-   nvidia-smi
-   docker run --rm --gpus all nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04 nvidia-smi
-   ```
-
-2. Установи CLI как обычно. Меняется только контейнер сервиса: CUDA 12 + cuDNN 9,
-   `fastembed-gpu` **вместо** `fastembed`, GPU-версия ONNX Runtime и `--gpus all`.
-   Не смешивай CPU- и GPU-пакеты в одном окружении. Сверь версию `fastembed-gpu`
-   с `PINNED_FASTEMBED` в `grafit/cli.py` и [матрицей ONNX Runtime](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html#requirements).
-   Одна правка `Dockerfile.embed` не поможет: `grafit up --rebuild-embed` генерирует
-   CPU-образ из `_DOCKERFILE_EMBED` в `grafit/cli.py`. Вместо правки исходников
-   выполни из корня репозитория той же версии, что и CLI:
-
-   ```bash
-   grafit up --no-embed
-   docker build -t grafit-embed:cuda -f - grafit <<'DOCKERFILE'
-   FROM nvidia/cuda:12.6.3-cudnn-runtime-ubuntu24.04
-   RUN apt-get update && apt-get install -y --no-install-recommends python3-venv ca-certificates \
-       && rm -rf /var/lib/apt/lists/* && python3 -m venv /opt/venv
-   ENV PATH="/opt/venv/bin:$PATH" FASTEMBED_CACHE_PATH=/models
-   RUN pip install --no-cache-dir fastembed-gpu==0.8.0 onnxruntime-gpu==1.22.0 fastapi uvicorn
-   WORKDIR /app
-   COPY embed_server.py server.py
-   CMD ["python","-c","import server,uvicorn; server._load(); p=server._model.model.model.get_providers(); print('ONNX providers:',p,flush=True); p[0]=='CUDAExecutionProvider' or exit('CUDA unavailable'); uvicorn.run(server.__getattr__('app'),host='0.0.0.0',port=8080)"]
-   DOCKERFILE
-   docker run -d --name grafit-embed-gpu --gpus all --restart unless-stopped \
-     -p 127.0.0.1:6401:8080 -v grafit-embed-gpu-cache:/models \
-     -e GRAFIT_EMBED_MODEL=intfloat/multilingual-e5-large grafit-embed:cuda
-   export GRAFIT_EMBED_URL=http://127.0.0.1:6401
-   ```
-
-   На первом старте модель скачивается в том. Порт 6401 должен быть свободен:
-   `--no-embed` не останавливает ранее запущенный CPU-сервис. Задай `GRAFIT_EMBED_URL`
-   также в окружении каждого MCP-клиента (или `embed_url` в `~/.grafit/config.json`,
-   сохранив остальные поля). Оставь ту же модель, что и при индексации.
-
-3. Дождись запуска и проверь расчёт **до** массовой индексации:
-
-   ```bash
-   docker logs --tail 30 grafit-embed-gpu
-   curl -fsS "$GRAFIT_EMBED_URL/health"
-   curl -fsS -H 'Content-Type: application/json' -d '{"texts":["query: проверка CUDA"]}' \
-     "$GRAFIT_EMBED_URL/embed" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["embeddings"][0]))'
-   nvidia-smi
-   ```
-
-   В логе первым должен быть `CUDAExecutionProvider` **у сессии модели**, в `/health` —
-   `ok`, `intfloat/multilingual-e5-large`, `fastembed` 0.8.0, размерность 1024; запрос
-   должен вернуть длину 1024. Проверь память и загрузку GPU во время `grafit load`.
-   Один ответ `/health` не доказывает работу CUDA: клиент при ошибке может перейти на CPU.
-   Если провайдер не поднялся, проверь драйвер, доступ контейнера к GPU, cuDNN и VRAM.
-   Для возврата на CPU останови `grafit-embed-gpu` и выполни `grafit up`. Для последующих
-   запусков GPU используй `grafit up --no-embed` и `docker start grafit-embed-gpu`;
-   `grafit down` сторонний контейнер не останавливает.
+`grafit refresh --all-stale` готовит проекты параллельно. `grafit indexing limits --jobs 2
+--cpu 4 --ram-mb 8192` задаёт число подготовок, ограничение CPU и адресного пространства
+**на процесс**, а не на всю машину. `GRAFIT_MAX_LOADS` ограничивает параллельные загрузки.
+`grafit indexing status --json` — прогресс этапа, скорость и прогноз в секундах.
+`grafit indexing pause` / `grafit indexing resume` ставят операции на паузу и продолжают
+их на контрольных точках. После аварии повторите исходную команду загрузки: используются
+только совместимые сохранённые результаты. Неизменённый код в рабочих копиях Git
+может переиспользовать результаты анализа; у каждого дерева остаётся свой граф.
 
 ### Фиксация версии (детерминизм векторов)
 Вектора зависят не от имени модели, а от **версии fastembed** (пример: e5-large сменил
@@ -152,8 +159,29 @@ CLS→mean pooling между версиями). Поэтому fastembed **за
   `evidence` — связи и тесты, `full` — с кодом. Передавайте `ref` уже полученных
   элементов в `seen`: неизменённые данные того же уровня не вернутся второй раз.
   `GRAFIT_TOKENIZER` — путь к локальному Hugging Face `tokenizer.json` модели клиента.
-  С ним лимит измеряется в токенах, без него — в байтах UTF-8 (`budget_unit`).
+  Можно передать `model` явно или в MCP `_meta["grafit/model"]`: поиск локального
+  `~/.grafit/tokenizers/<model>/tokenizer.json` или кэша Hugging Face без скачивания.
+  С токенизатором лимит измеряется в токенах, иначе в байтах UTF-8 (`budget_unit`).
   Бюджет относится к JSON без транспортной обёртки; `truncated` — неполный ответ.
+  `session` хранит карту, `grafit_resume(session, project)` передаёт её другому агенту.
+  `delta=true` исключает известные узлы; `removed` значит «вышло из выборки», не «удалено из кода».
+  `compact=true` заменяет повторяющиеся строки индексами таблицы `strings`.
+  `role=planner|implementer|reviewer|tester` определяет приоритет сведений при нехватке места.
+  `cost` различает подсчёт и оценку, указывает повторы и исключённый объём исходников.
+- **`grafit_preflight`** — одна проверка перед созданием (`action=create`, `description`, `file`)
+  или изменением (`action=modify`, `symbol`). Например:
+  `grafit analyze preflight --json '{"action":"modify","symbol":"OrderService","role":"tester"}'`.
+- **`grafit_architecture_check`** — выберите `kinds`: `fields`, `config` (ключи без значений),
+  `jobs`, `sql`, `boundaries`, `diagrams`. Параметр `rules` задаёт запрещённые связи, например
+  `[{"name":"domain","from":"**/Domain/*","to":"*Repository"}]`; `diagrams` — маски
+  Markdown/Mermaid и PlantUML внутри проекта. Для трассировки от поля передайте
+  `source="field:OrderDto.Total"` в `grafit_data_flow`; `reverse=true` меняет направление.
+  Анализ статический: динамический SQL, рефлексия и вычисляемые ключи могут быть не видны.
+- **`grafit_assess`** — признаки переиспользования кандидатов поиска в рабочем diff.
+  `duplicates=true` добавляет разбор возможных ложных дублей. Это не голоса пользователя.
+  Только по его явной оценке вызывайте `grafit_confirm(confirmation_id, useful)`.
+  В `grafit_usage` есть разрезы `versions`, `schemas` и отдельный `legacy`;
+  `grafit_health` различает покрытие кода и других типов файлов.
 - **`grafit_explain`, `grafit_impact`, `grafit_tests`, `grafit_trace`, `grafit_find_path`**
   принимают имя, `путь:символ`, `путь:строка:символ` или `@id:…` из поиска. Для одноимённых
   символов используйте точный селектор. `tests` различает прямые, косвенные и предполагаемые
@@ -334,6 +362,46 @@ GRAFIT_WORKSPACE=/path/to/projects.json GRAFIT_TOOLS=orchestrator grafit mcp
 Если и мост не помог, отдаётся **fallback**: связанные символы по конвенциям и ближайшим
 references/imports вместо «не найдено».
 
+## Веб-панель и интеграция с оркестратором
+
+`grafit ui` → `http://127.0.0.1:6402/`. Для ограничения карты укажите `--project имя`
+несколько раз. Доступны поиск с исходниками, движение данных, дубли, сравнение ревизий,
+полнота индекса, нагрузка и прогресс. Предпросмотр обязателен перед применением настроек.
+Выбор модели относится к следующей ручной индексации: он не подменяет векторы уже
+работающих графов. Пауза и модель общие для всей установки. Панель предназначена для
+доверенного локального компьютера, не выставляйте её наружу через прокси.
+
+`grafit serve --access /private/access.json` запускает отдельный API на `127.0.0.1:6403`.
+Для внешнего адреса обязательны `--listen`, `--cert` и `--key` (TLS). Файл прав содержит
+только имена графов из `grafit list` и SHA-256 случайных высокоэнтропийных токенов:
+`{"workspaces":{"billing":{"projects":["api","shop"],"read_sha256":[],"write_sha256":[]}}}`.
+Заполните массивы 64-значными hex-хешами (нижний регистр, без перевода строки в исходном
+токене). Пустой набор прав недействителен. Каждый токен закреплён за одним workspace;
+права перечитываются при запуске. Не передавайте сам токен в URL или настройках проекта.
+
+Например, AgentSpace может вызывать API без зависимости от внутреннего устройства Grafit.
+Префикс `/api/v1/`, заголовок `Authorization: Bearer <токен>`, для POST — `Content-Type: application/json`.
+
+| Метод и путь | Назначение |
+|---|---|
+| GET `status`, `map` | Назначенные графы, прогресс и связи по контрактам |
+| POST `search`, `flow`, `architecture`, `contracts` | `project` и необязательные дополнительные `projects`, всего до восьми; `question`, `source`, `kinds`, `query` соответственно |
+| POST `plan`, `impact`, `tests`, `risk` | `project` и `question` для плана, `symbol` для остальных |
+| POST `dupes`, `health`, `review` | `project`; для сравнения — `base`, `head`, `offset` |
+| POST `orchestrate` | Разовая оценка по `project`, `projects`, `tasks` как в MCP; `offline=true` без БД |
+| GET `tasks` | Активные задачи, рекомендательные брони, конфликты, порядок и группы параллельного запуска |
+| POST `tasks` / DELETE `tasks/{id}` | Создать или заменить задачу / снять бронь. Нужен write-токен |
+| GET `events` | SSE, продолжение через `Last-Event-ID` или `?after=N` |
+
+Пример регистрации: `{"id":"price","project":"api","agent":"dev","files":["src/prices.ts"],"contracts":["GET /prices"],"context":["src/types.ts"],"depends_on":[],"ttl":3600}`.
+`ttl` в секундах, максимум неделя. Обновляйте запись до истечения TTL; повторная подача
+фиксирует свежий контекст. События `task_created`, `task_updated`, `task_expired`,
+`task_removed`, `dependency_changed`, `context_stale` приходят как JSON. Проверка изменений
+идёт при чтении и во время SSE-подписки. Журнал ограничен: после долгого разрыва сначала
+получите `tasks`. При работе с разными заказчиками разделяйте списки проектов; для
+физической изоляции используйте разные `GRAFIT_HOME` и экземпляры БД. Ни один токен
+внешнего API не даёт прав менять локальные настройки, модель или запускать установку.
+
 ## Разделение данных между проектами
 Один FalkorDB, **один именованный граф на проект** (имя = basename git-репо, очищенное).
 Реестр `~/.grafit/projects.json` ловит коллизии имён. Модель эмбеддингов общая
@@ -375,6 +443,21 @@ grafit quality --model intfloat/multilingual-e5-large --baseline baseline.json -
 По умолчанию поиск объединяет вектор и лексику, расширяет русские термины, учитывает
 точные имена и текст реализации. `score` — близость векторов, а не вероятность и не
 итоговый порядок. Для сравнения: `grafit query --no-hybrid`, для кросс-энкодера — `--rerank`.
+Вердикт и score лидера относятся к одной строке. По умолчанию слабый запрос можно
+переформулировать автоматически (отключение: `--no-rewrite`). В запрос можно передавать
+трассировку ошибки без секретов. `--exclude tests --exclude mobile` исключает области,
+`--exclude 'path:legacy/*'` — маску. `--offset` и `-k` перелистывают результаты одного
+снимка. `--rerank auto` использует настроенную модель для неоднозначных ответов;
+`--rerank off` отключает её. В JSON поиска `sources` содержит стратегию каждой выборки.
+
+В `~/.grafit/config.json` добавьте раздел `search`, сохраняя настройки индекса:
+```json
+{"search":{"projects":{"shop":{"dictionary":{"ЛК":["личный кабинет","AccountDashboard"]}}},
+ "thresholds":[{"project":"shop","language":"ru","model":"intfloat/multilingual-e5-large",
+                "strong":0.175,"none":0.20,"gap":0.013}],
+ "reranker":"BAAI/bge-reranker-v2-m3"}}
+```
+Пороги задаются в **дистанциях** (меньше — ближе). Проверьте поддержку модели своим fastembed.
 JS/TS в `server/` относится к backend, в `client/` — к frontend. В пакетах учитываются
 зависимости, явно указать слой можно через `\"grafit\":{\"layer\":\"backend\"}` в `package.json`.
 
@@ -437,6 +520,7 @@ grafit поднимает контейнеры на уникальных хос�
 - **6399** — FalkorDB, данные/запросы (Redis-протокол). `--port` (CLI) / `GRAFIT_PORT` (MCP).
 - **6400** — встроенный web-UI графа FalkorDB.
 - **6401** — `grafit-embed`, HTTP `/embed` и `/health`. `GRAFIT_EMBED_URL` у клиентов.
+- **6402** — `grafit ui`; **6403** — `grafit serve`. Изменить: `--http-port`.
 
 Уникальны, чтобы не конфликтовать со стандартным Redis/FalkorDB на 6379 и dev-сервером на 3000.
 

@@ -1,16 +1,28 @@
-# grafit-embed — общий сервис эмбеддингов (модель в RAM один раз, отвечает всем).
-# Compose-вариант: контекст = корень репо, COPY standalone-сервера. `grafit up` собирает
-# эквивалентный образ сам (см. cli `_build_embed_image`), репо для него не нужно.
-#
-# fastembed ЗАПИНЕН: вектора зависят от версии реализации (пример — CLS→mean pooling для
-# e5). Версия обязана совпадать с PINNED_FASTEMBED в grafit/cli.py и пином в pyproject.toml.
-FROM python:3.12-slim
+# Compose и grafit up используют один Dockerfile. По умолчанию образ только CPU.
+ARG BASE_IMAGE=python:3.12-slim
+FROM ${BASE_IMAGE}
 WORKDIR /app
-RUN pip install --no-cache-dir "fastembed==0.8.0" fastapi "uvicorn[standard]"
+ARG GPU=cpu
+ENV PYTHONPATH=/opt/grafit-deps
+# На AMD ONNX Runtime уже установлен в базовом образе ROCm. Изолируем зависимости
+# приложения, чтобы pip не затёр библиотеки ROCm одноимённым CPU-модулем.
+RUN set -eu; \
+    case "$GPU" in \
+      cpu) runtime='fastembed==0.8.0' ;; \
+      nvidia) runtime='fastembed-gpu==0.8.0 onnxruntime-gpu[cuda,cudnn]==1.22.0' ;; \
+      amd) runtime='fastembed==0.8.0' ;; \
+      *) exit 1 ;; \
+    esac; \
+    python3 -m pip install --no-cache-dir --target /opt/grafit-deps $runtime fastapi 'uvicorn[standard]' psutil; \
+    if [ "$GPU" = amd ]; then \
+        rm -rf /opt/grafit-deps/onnxruntime /opt/grafit-deps/onnxruntime-*.dist-info; \
+        python3 -c "import onnxruntime as o; assert 'ROCMExecutionProvider' in o.get_available_providers()"; \
+    fi
 ARG EMBED_MODEL=intfloat/multilingual-e5-large
-ENV GRAFIT_EMBED_MODEL=${EMBED_MODEL}
-# Запекаем модель в образ ДО COPY сервера: правки server.py не триггерят пере-скачивание.
-RUN python -c "import os; from fastembed import TextEmbedding; TextEmbedding(model_name=os.environ['GRAFIT_EMBED_MODEL'])"
-COPY grafit/embed_server.py /app/server.py
+ENV GRAFIT_EMBED_MODEL=${EMBED_MODEL} GRAFIT_EMBED_GPU=${GPU} FASTEMBED_CACHE_PATH=/opt/grafit-models
+# Модель запекается до COPY. Во время сборки GPU не нужен, после сборки сеть не нужна.
+RUN python3 -c "import os; from fastembed import TextEmbedding; TextEmbedding(model_name=os.environ['GRAFIT_EMBED_MODEL'],providers=['CPUExecutionProvider'])"
+ENV HF_HUB_OFFLINE=1 GRAFIT_EMBED_CONTAINER=1
+COPY grafit/embed_server.py grafit/embed_runtime.py /app/grafit/
 EXPOSE 8080
-CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8080"]
+CMD ["python3", "-m", "uvicorn", "grafit.embed_server:app", "--host", "0.0.0.0", "--port", "8080"]

@@ -210,6 +210,7 @@ def meta_home(tmp_path, monkeypatch):
 
 def test_spawn_background_only_for_known_project_and_debounced(meta_home, monkeypatch):
     tmp, calls = meta_home
+    monkeypatch.delenv("GRAFIT_MCP_REFRESH", raising=False)
     assert refresh.spawn_background() is None and not calls     # проекта нет в meta.json
     common.save_meta("proj", commit="abc", root=str(tmp / "proj"))
     assert refresh.spawn_background() == "proc"

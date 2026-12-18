@@ -5,10 +5,10 @@
 («ровно один догоняющий проход на проект») и глобальный семафор заливок (GRAFIT_MAX_LOADS).
 """
 from __future__ import annotations
-import os, re, shutil, subprocess, sys, time
+import hashlib, json, os, re, shutil, subprocess, sys, time
 from pathlib import Path
 
-from . import common, sources
+from . import common, pipeline, sources
 
 log = common.log
 
@@ -38,13 +38,14 @@ def load_coalesced(name: str, prepare=None, **index_kw) -> bool:
         try:
             while True:
                 common.take_rerun(name)
-                try:
-                    snapshot = prepare() if prepare else None
-                    if isinstance(snapshot, sources.Snapshot):
-                        index_kw["snapshot"] = snapshot
-                    index.index_project(graph=name, **index_kw)
-                finally:
-                    common.release_load_lock()
+                with pipeline.job(name) as job:
+                    if prepare:
+                        job.begin("graphify")
+                        snapshot = prepare()
+                        if isinstance(snapshot, sources.Snapshot):
+                            index_kw["snapshot"] = snapshot
+                    index.index_project(graph=name, job=job, **index_kw)
+                    _extraction_path(name).unlink(missing_ok=True)
                 if not common.rerun_pending(name):
                     break
                 log(f"[grafit] во время заливки '{name}' пришли изменения — ещё один проход")
@@ -195,7 +196,7 @@ def graphify_update(root: Path, force: bool = False, no_cluster: bool = False) -
     return r.returncode == 0
 
 
-def plan(name: str, root: Path, min_commits: int = 1) -> dict:
+def plan(name: str, root: Path, min_commits: int = 1, *, allow_chosen=True, model=None) -> dict:
     """Нужно ли обновлять граф проекта и как: {stale, why, graphify, force, f}."""
     f = common.graph_freshness(name, root)
     gj = root / "graphify-out" / "graph.json"
@@ -205,6 +206,15 @@ def plan(name: str, root: Path, min_commits: int = 1) -> dict:
     stale = common.is_stale(f, min_commits) or ign or upgrade or f.get("reason") == "no_meta"
     code = f.get("code_changed")
     why = []
+    if meta.get("model"):
+        from .index import _selected
+        cfg = common.load_config() or {}
+        selected = _selected(cfg, model, allow_chosen)
+        if selected and (selected != meta["model"] or selected != cfg.get("model")
+                         or (cfg.get("fastembed") or None) != (meta.get("fastembed") or None)
+                         or cfg.get("dim") != meta.get("dim")):
+            stale = True
+            why.append("изменилась модель эмбеддингов")
     if f.get("reason") == "no_meta":
         why.append("нет метаданных сборки")
     elif f.get("reason") == "missing_manifest":
@@ -224,6 +234,31 @@ def plan(name: str, root: Path, min_commits: int = 1) -> dict:
             "graphify": rebuild, "force": False}
 
 
+def _extraction_path(name):
+    return common.HOME / "index-progress" / (common.sanitize(name) + ".extract")
+
+
+def _extract(name, root, snapshot, patterns, force):
+    """После обрыва не перезапускать graphify поверх уже полученного graph.json."""
+    path = _extraction_path(name)
+    graph = common.source_path(root, "graphify-out/graph.json")
+    identity = dict(version=sources.INDEX_VERSION, source=snapshot.sha, ignore=common.ignore_sha(patterns),
+                    root=hashlib.sha256(os.fsencode(root)).hexdigest())
+    if not force and graph and graph.is_file() and path.exists() and not path.is_symlink():
+        try:
+            prior = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            prior = None
+        if prior == dict(identity, graph=common.file_sha(graph)):
+            log(f"[grafit refresh] {name}: graphify уже выполнен до остановки")
+            return
+    if graphify_update(root, force=force) is False:
+        raise RuntimeError(f"{name}: graphify update не выполнен, предыдущий граф сохранён")
+    graph = common.source_path(root, "graphify-out/graph.json")
+    if graph and graph.is_file():
+        common.atomic_json(path, dict(identity, graph=common.file_sha(graph)))
+
+
 def refresh_project(root: Path, *, min_commits: int = 1, after_hook: bool = False,
                     skip_graphify: bool = False, dry_run: bool = False, wait_timeout: float = 660,
                     index_kw: dict | None = None, graph: str | None = None) -> str:
@@ -231,13 +266,19 @@ def refresh_project(root: Path, *, min_commits: int = 1, after_hook: bool = Fals
     graphify-хук, мы только ждём его и заливаем (сами graphify не запускаем — не гоняться)."""
     root = common.project_root(root)
     name = common.graph_name(graph, root)
-    p = plan(name, root, min_commits)
+    kw = {"project": str(root), "host": "localhost", "port": 6399}
+    kw.update(index_kw or {})
+    kw["allow_chosen"] = (not after_hook and os.environ.get("GRAFIT_BACKGROUND") != "1"
+                          and kw.get("allow_chosen", True))
+    selection = dict(allow_chosen=kw["allow_chosen"], model=kw.get("model"))
+    p = plan(name, root, min_commits, **selection)
     if not p["stale"]:
         return f"{name}: {p['why']} — пропуск"
     if dry_run:
         rebuild = p["graphify"] and not (skip_graphify or after_hook)
         act = ("graphify update" + (" --force" if p["force"] else "") + " + load") if rebuild else "load"
         return f"{name}: {p['why']} → {act}"
+    kw.setdefault("no_snippets", p.get("f", {}).get("graph", {}).get("no_snippets", False))
     gj = root / "graphify-out" / "graph.json"
     if after_hook:
         # База — время коммита: graph.json новее него ⇒ уже пересобран после этого коммита.
@@ -248,8 +289,6 @@ def refresh_project(root: Path, *, min_commits: int = 1, after_hook: bool = Fals
             base = time.time() - 5
         if not wait_graph_rebuild(gj, base, wait_timeout):
             return f"{name}: graph.json не пересобран за {int(wait_timeout)}s — предыдущий граф сохранён"
-    kw = {"project": str(root), "host": "localhost", "port": 6399}
-    kw.update(index_kw or {})
     prepare = None
     if not (after_hook or skip_graphify):
         # graphify update — под тем же замком проекта, что и load: два refresh одного проекта
@@ -259,14 +298,14 @@ def refresh_project(root: Path, *, min_commits: int = 1, after_hook: bool = Fals
 
         def prepare():
             nonlocal first
-            current = p if first else plan(name, root, min_commits)
+            current = p if first else plan(name, root, min_commits, **selection)
             first = False
             meta = current.get("f", {}).get("graph", {})
-            snapshot = sources.capture(name, root, common.load_ignore_patterns(root), meta=meta)
+            patterns = common.load_ignore_patterns(root)
+            snapshot = sources.capture(name, root, patterns, meta=meta)
             old_sha = meta.get("source_sha")
             if current["graphify"] or (old_sha and snapshot.sha != old_sha):
-                if graphify_update(root, force=current["force"]) is False:
-                    raise RuntimeError(f"{name}: graphify update не выполнен, предыдущий граф сохранён")
+                _extract(name, root, snapshot, patterns, current["force"])
             return snapshot
     done = load_coalesced(name, prepare=prepare, **kw)
     return f"{name}: {'залит' if done else 'обновление уже идёт — поставлен rerun'} ({p['why']})"
@@ -281,10 +320,14 @@ def watch_project(root: Path, *, debounce: float = 2, interval: float = 1,
     root = common.project_root(root)
     name = common.graph_name(graph, root)
     pending = None
+    index_kw = {**(index_kw or {}), "allow_chosen": False}
     while True:
+        if pipeline.is_paused():
+            time.sleep(interval)
+            continue
         if not root.is_dir():
             raise FileNotFoundError(f"каталог проекта недоступен: {root}")
-        p = plan(name, root)
+        p = plan(name, root, allow_chosen=False)
         if not p["stale"]:
             pending = None
         else:
@@ -328,27 +371,46 @@ def spawn_background(root=None, debounce: float = DEBOUNCE_S):
         out = open(logp, "a", encoding="utf-8")
         cmd = [sys.executable, "-m", "grafit.cli", "refresh", str(root)]
         return subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                cwd=str(root), start_new_session=True, close_fds=True)
+                                cwd=str(root), start_new_session=True, close_fds=True,
+                                env={**os.environ, "GRAFIT_BACKGROUND": "1"})
     except Exception as ex:          # фон — best effort: MCP-сервер должен стартовать всегда
         log(f"[grafit mcp] фоновый refresh не запущен: {ex!r}")
         return None
 
 
+def _refresh_one(item, **options):
+    name, root = item
+    try:
+        return refresh_project(root, graph=name, **options)
+    except SystemExit as ex:
+        return f"{name}: ошибка — {ex}"
+    except Exception as ex:
+        return f"{name}: ошибка — {ex!r}"
+
+
 def refresh_all_stale(min_commits: int = 1, dry_run: bool = False, index_kw: dict | None = None,
                       skip_graphify: bool = False):
-    """Все графы из meta.json, отставшие по коду (по одному, последовательно)."""
+    """Подготовка следующего проекта параллельна расчёту эмбеддингов предыдущего."""
+    from functools import partial
+    items = []
     for name, m in sorted(common.load_meta().items()):
         root = Path(m.get("root") or "")
         if not m.get("root") or not root.is_dir():
             log(f"{name}: корень {m.get('root')!r} не найден — пропуск")
             continue
-        try:
-            yield refresh_project(root, graph=name, min_commits=min_commits, dry_run=dry_run,
-                                  skip_graphify=skip_graphify, index_kw=index_kw)
-        except SystemExit as ex:            # index.* зовёт sys.exit на фатальных ошибках проекта
-            yield f"{name}: ошибка — {ex}"
-        except Exception as ex:
-            yield f"{name}: ошибка — {ex!r}"
+        items.append((name, root))
+    run = partial(_refresh_one, min_commits=min_commits, dry_run=dry_run,
+                  skip_graphify=skip_graphify, index_kw=index_kw)
+    workers = min(len(items), pipeline.limits()["jobs"])
+    if dry_run or workers < 2:
+        yield from map(run, items)
+        return
+    # У каждого процесса свои дескрипторы flock, настройки окружения и лимиты.
+    # spawn не наследует сокеты FalkorDB и потоки уже загруженной модели.
+    from concurrent.futures import ProcessPoolExecutor
+    import multiprocessing
+    with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn")) as pool:
+        yield from pool.map(run, items)
 
 
 # --- post-commit хук ---

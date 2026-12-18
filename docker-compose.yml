@@ -36,7 +36,7 @@ services:
       - grafit-embed-cache:/root/.cache/fastembed
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if b'\"status\": \"ok\"' in urllib.request.urlopen('http://localhost:8080/health').read() else 1)"]
+      test: ["CMD", "python3", "-c", "import json,sys,urllib.request; sys.exit(json.load(urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)).get('status') != 'ok')"]
       interval: 10s
       timeout: 5s
       retries: 30

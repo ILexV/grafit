@@ -20,88 +20,45 @@ DEFAULT_EMBED_MODEL = "intfloat/multilingual-e5-large"
 # с пином в pyproject.toml и Dockerfile.embed. Сменил — перезалей проекты `--no-cache`.
 PINNED_FASTEMBED = "0.8.0"
 
-_DOCKERFILE_EMBED = f"""\
-FROM python:3.12-slim
-WORKDIR /app
-RUN pip install --no-cache-dir "fastembed=={PINNED_FASTEMBED}" fastapi "uvicorn[standard]"
-ARG EMBED_MODEL=intfloat/multilingual-e5-large
-ENV GRAFIT_EMBED_MODEL=${{EMBED_MODEL}}
-# Запекаем модель в образ ДО COPY сервера: правки server.py не триггерят пере-скачивание.
-RUN python -c "import os; from fastembed import TextEmbedding; TextEmbedding(model_name=os.environ['GRAFIT_EMBED_MODEL'])"
-COPY server.py /app/server.py
-EXPOSE 8080
-CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8080"]
-"""
-
 
 def _container_exists(name: str) -> bool:
     return bool(subprocess.run(["docker", "ps", "-aq", "-f", f"name=^{name}$"],
-                               capture_output=True, text=True).stdout.strip())
-
-
-def _image_exists(ref: str) -> bool:
-    return bool(subprocess.run(["docker", "images", "-q", ref],
-                               capture_output=True, text=True).stdout.strip())
-
-
-def _build_embed_image(model: str):
-    """Собрать образ grafit-embed из standalone embed_server.py (контекст в ~/.grafit)."""
-    # Путь к standalone-серверу без import (он тянет fastapi, которого нет в окружении тула).
-    src = Path(__file__).resolve().parent / "embed_server.py"
-    bd = common.HOME / "embed-build"
-    bd.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src, bd / "server.py")
-    (bd / "Dockerfile").write_text(_DOCKERFILE_EMBED, encoding="utf-8")
-    print(f"собираю образ {EMBED_IMAGE} (модель {model} запекается — это разово, ~несколько минут)…")
-    subprocess.run(["docker", "build", "-t", EMBED_IMAGE,
-                    "--build-arg", f"EMBED_MODEL={model}", str(bd)], check=True)
-
-
-def _up_embed(model: str, rebuild: bool):
-    if rebuild and _container_exists(EMBED_CONTAINER):
-        subprocess.run(["docker", "rm", "-f", EMBED_CONTAINER])
-    if _container_exists(EMBED_CONTAINER) and not rebuild:
-        subprocess.run(["docker", "start", EMBED_CONTAINER])
-    else:
-        if rebuild or not _image_exists(EMBED_IMAGE):
-            _build_embed_image(model)
-        subprocess.run([
-            "docker", "run", "-d", "--name", EMBED_CONTAINER, "--restart", "unless-stopped",
-            "-p", f"127.0.0.1:{EMBED_PORT}:8080",
-            "-e", f"GRAFIT_EMBED_MODEL={model}",
-            "-v", "grafit-embed-cache:/root/.cache/fastembed",
-            EMBED_IMAGE])
-    url = f"http://127.0.0.1:{EMBED_PORT}"
-    common.update_config(embed_url=url)
-    print(f"grafit-embed '{EMBED_CONTAINER}' на {url}  (модель {model}, embed_url прописан в config)")
+                               capture_output=True, text=True, check=True).stdout.strip())
 
 
 def _up(args):
+    from . import hardware, offline
     # Идемпотентно: если контейнер есть — стартуем, иначе создаём.
     if _container_exists(CONTAINER):
-        subprocess.run(["docker", "start", CONTAINER])
+        subprocess.run(["docker", "start", CONTAINER], check=True)
     else:
         subprocess.run([
-            "docker", "run", "-d", "--name", CONTAINER, "--restart", "unless-stopped",
+            "docker", "run", *(["--pull=never"] if offline.enabled() else []),
+            "-d", "--name", CONTAINER, "--restart", "unless-stopped",
             "-p", f"127.0.0.1:{args.port}:6379", "-p", f"127.0.0.1:{UI_PORT}:3000",
-            "-v", "grafit-falkordb:/data", IMAGE])
+            "-v", "grafit-falkordb:/data", IMAGE], check=True)
     print(f"FalkorDB '{CONTAINER}' на 127.0.0.1:{args.port} (UI :{UI_PORT})")
     if args.no_embed:
         print("grafit-embed пропущен (--no-embed) — модель будет грузиться в каждый процесс локально")
         return
     cfg = common.load_config() or {}
     model = args.embed_model or cfg.get("model") or DEFAULT_EMBED_MODEL
-    _up_embed(model, rebuild=args.rebuild_embed)
+    hardware.up_embed(model, args.rebuild_embed, args.gpu, args)
 
 
 def _down(args):
-    subprocess.run(["docker", "stop", EMBED_CONTAINER, CONTAINER])
+    from . import native
+    native.stop()
+    if shutil.which("docker"):
+        names = [name for name in (EMBED_CONTAINER, CONTAINER) if _container_exists(name)]
+        if names:
+            subprocess.run(["docker", "stop", *names], check=True)
 
 
 def _index_kw(args) -> dict:
     return dict(host=args.host, port=args.port, model=getattr(args, "model", None),
                 no_snippets=getattr(args, "no_snippets", False), no_cache=getattr(args, "no_cache", False),
-                threads=getattr(args, "threads", 4), batch=getattr(args, "batch", 16),
+                threads=getattr(args, "threads", 4), batch=getattr(args, "batch", 0),
                 build=getattr(args, "build", False), force=getattr(args, "force", False))
 
 
@@ -205,45 +162,44 @@ def _status(args):
 
 
 def _query(args):
-    from . import search
+    from . import discovery, search
     cfg = common.load_config()
     if not cfg:
         sys.exit("config нет — сначала `grafit load`")
     name = common.graph_name(args.graph)
     common.use_layers(name)
-    model = search.get_embedder(cfg, threads=args.threads)
-    qvec = search.embed_query(model, cfg, args.question)
-    reranker = rname = None
-    if args.rerank:
-        reranker, rname = search.get_reranker(threads=args.threads)
     g = common.connect(args.host, args.port).select_graph(name)
     live = None if args.graph else common.project_root()
     freshness = common.graph_freshness(name, live)
-    res = search.search_ex(g, qvec, args.question, k=args.k, cand=args.cand,
-                           test_penalty=args.test_penalty, hybrid=args.hybrid,
-                           lex_weight=args.lex_weight, drop_generic=not args.no_generic_filter,
-                           reranker=reranker, kind=args.kind, project=name, freshness=freshness,
-                           config=cfg, endpoint=(args.host, args.port))
-    rows = res["rows"]
+    common.check_vectors(name, cfg, freshness.get("graph") or {})
+    model = search.get_embedder(cfg, threads=args.threads)
+    res = discovery.lookup(g, name, args.question, embed=lambda q: search.embed_query(model, cfg, q),
+                           kind=args.kind, k=args.k, offset=args.offset, freshness=freshness,
+                           config=cfg, endpoint=(args.host, args.port), cand=args.cand,
+                           test_penalty=args.test_penalty, hybrid=args.hybrid, lex_weight=args.lex_weight,
+                           drop_generic=not args.no_generic_filter, rewrite=args.rewrite,
+                           language=args.language, exclude=args.exclude, rerank=args.rerank, threads=args.threads)
+    rows = res["rows"][args.offset:args.offset + args.k]
     fresh = common.freshness_line(name, live_root=live, f=freshness)
     if not res["candidates"]:
         print(f"{fresh}\nграф '{name}': пуст (залит ли проект? `grafit load`)"); return
+    if args.offset and not rows:
+        print(f"{fresh}\n[{name}] Больше результатов нет"); return
     if not rows:
         print(f"{fresh}\n[{name}] {args.question}\nпо фильтру --kind {args.kind} ничего: все "
               f"{res['filtered_out']} ближайших узлов — другого вида; повтори с --kind all"); return
     quality = search.result_quality(res)
     if quality == "none":
-        print(f"{fresh}\n[{name}] {args.question}\nничего похожего (лучший score "
-              f"{1 - res['best_dist']:.3f} < {1 - search.NONE_DIST:.3f}) — по этой формулировке не "
-              f"найдено; переформулируй, это не гарантия, что кода нет"); return
-    mode = ("гибрид" if args.hybrid else "вектор") + (f"+реранк:{rname}" if reranker else "")
+        print(f"{fresh}\n[{name}] {args.question}\nничего похожего по этой формулировке; "
+              "переформулируй, это не гарантия, что кода нет"); return
+    mode = "гибрид" if args.hybrid else "вектор"
     mode += f", kind={args.kind}" if args.kind != "all" else ""
     best = "" if res["best_dist"] is None else f", лучший score {1 - res['best_dist']:.2f}"
     if res["best_dist"] is not None and res.get("bg_dist") is not None:
         best += f", отрыв от фона {res['bg_dist'] - res['best_dist']:.3f}"
     mode += f", совпадение: {'сильное' if quality == 'strong' else 'слабое — проверь'}{best}"
     print(f"{fresh}\n[{name}] {args.question}   ({mode})\n{'=' * 70}")
-    root = common.project_root() if args.snippet else None
+    root = (common.load_registry().get(name) or live) if args.snippet else None
     fcache: dict = {}
     nb_shown = False
     for nid, label, ft, sf, loc, clabel, text, score in rows:
@@ -252,7 +208,7 @@ def _query(args):
         print(f"\n● {label}  ({ft}){tag}{sc}")
         if sf:
             print(f"   {sf}:{loc}   сообщество: {clabel}")
-        if args.snippet and not common.synthetic_node(nid):
+        if root and not common.synthetic_node(nid):
             snip = common.read_snippet(root, sf, loc, window=3, max_chars=240, cache=fcache)
             for ln in snip.splitlines():
                 print(f"     │ {ln}")
@@ -301,6 +257,7 @@ def _similar(args):
     if args.file:
         import os
         cfg = common.load_config()
+        common.check_vectors(name, cfg or {}, common.load_meta().get(name) or {})
         model = search.get_embedder(cfg, threads=args.threads)
         pfx = "passage: " if cfg["is_e5"] else ""
         emb = lambda ts: [v.tolist() for v in model.embed([pfx + t for t in ts])]
@@ -360,7 +317,7 @@ def _analyze(args):
     from . import mcp_server as server
     server.HOST, server.PORT = args.host, args.port
     name = "grafit_" + args.tool.removeprefix("grafit_")
-    if name not in server._TOOLS or name == "grafit_feedback":
+    if name not in server._TOOLS or name in server.WRITE_TOOLS:
         sys.exit("Неизвестный или отключённый инструмент чтения")
     try:
         params = json.loads(sys.stdin.read() if args.json == "-" else args.json)
@@ -391,6 +348,9 @@ def main():
     p.add_argument("--no-embed", action="store_true", help="не поднимать grafit-embed (модель локально в каждом процессе)")
     p.add_argument("--embed-model", default=None, help=f"модель для grafit-embed (по умолч. из config или {DEFAULT_EMBED_MODEL})")
     p.add_argument("--rebuild-embed", action="store_true", help="пересобрать образ grafit-embed (смена модели)")
+    p.add_argument("--gpu", choices=["auto", "cpu", "nvidia", "amd", "apple"], default="auto")
+    for option in ("threads", "batch-size", "ram-mb", "vram-mb"):
+        p.add_argument("--" + option, type=int, default=0, help="0 — автоматический выбор")
     p.set_defaults(fn=_up)
     p = sub.add_parser("down", help="остановить FalkorDB + grafit-embed"); p.set_defaults(fn=_down)
 
@@ -402,7 +362,7 @@ def main():
     p.add_argument("--no-cache", action="store_true")
     p.add_argument("--force", action="store_true",
                    help="перезалить даже если graph.json не изменился (обходит coalesce, кэш сохраняется)")
-    p.add_argument("--threads", type=int, default=4); p.add_argument("--batch", type=int, default=16)
+    p.add_argument("--threads", type=int, default=4); p.add_argument("--batch", type=int, default=0, help="0 — автоматически")
     p.set_defaults(fn=_load)
 
     p = sub.add_parser("refresh", help="обновить отставший граф: graphify update (без LLM) + load")
@@ -469,7 +429,11 @@ def main():
                    help="вектор + лексика, --no-hybrid для чистого вектора")
     p.add_argument("--lex-weight", type=float, default=0.4)
     p.add_argument("--no-generic-filter", action="store_true")
-    p.add_argument("--rerank", action="store_true", help="кросс-энкодер реранкер, opt-in")
+    p.add_argument("--rerank", nargs="?", choices=("auto", "off", "on"), const="on", default="auto")
+    p.add_argument("--rewrite", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--language", default="")
+    p.add_argument("--exclude", action="append", default=[], help="исключить слой или путь; повторяемый")
+    p.add_argument("--offset", type=int, default=0)
     p.add_argument("--threads", type=int, default=4); p.add_argument("--graph", default=None)
     p.set_defaults(fn=_query)
 
@@ -548,8 +512,16 @@ def main():
 
     p = sub.add_parser("mcp", help="запустить MCP-сервер (stdio)"); p.set_defaults(fn=_mcp)
 
+    # Keep the stdio entry point independent of installer, GPU and HTTP dependencies.
+    if sys.argv[1:] != ["mcp"]:
+        from . import hardware, installer, maintenance, pipeline, webapp
+        for module in (hardware, installer, maintenance, pipeline, webapp):
+            module.register(sub)
     args = ap.parse_args()
-    args.fn(args)
+    try:
+        args.fn(args)
+    except (ValueError, RuntimeError, OSError, subprocess.CalledProcessError) as exc:
+        ap.exit(1, f"grafit {args.cmd}: {exc}\n")
 
 
 if __name__ == "__main__":

@@ -37,7 +37,10 @@ def test_graph_identity_impact_and_simultaneous_work(roots):
     assert result['shared'][0]['agents'] == ['billing', 'qa', 'tax']
     assert result['tasks'][-1]['unresolved'][0]['reason'] == 'ambiguous'
     assert {(c['kind'], *c['tasks']) for c in result['conflicts']} == {
-        ('symbol', 'fee', 'round'), ('file', 'cart', 'save'), ('breaking_dependency', 'cart', 'fee')}
+        ('symbol', 'fee', 'round'), ('file', 'cart', 'save'), ('breaking_dependency', 'cart', 'fee'),
+        ('semantic_dependency', 'cart', 'round')}
+    assert result['order'].index('round') < result['order'].index('cart')
+    assert all(not {'cart', 'save'} <= set(batch) for batch in result['batches'])
     assert {(e['from'], e['to']) for e in result['dependencies']} == {('cart', 'fee'), ('cart', 'round'), ('cart', 'audit')}
     assert result['impact']['fee']['tests'] == [{'file': 'tests/cart.py', 'confidence': 'indirect'}]
     assert result['impact']['fee']['consumers'][0]['source']['label'] == 'checkout()'
@@ -75,6 +78,7 @@ def test_file_scope_includes_consumers_without_claiming_all_functions(roots):
     assert not result['shared']
     assert result['conflicts'][0]['kind'] == 'file'
     assert result['impact']['order']['symbols'][0]['direct'] == 1
+    assert all(result['order'].index(n) < result['order'].index('report') for n in ('order', 'fmt'))
     assert {(d['from'], d['to']) for d in result['dependencies']} == {('report', 'order'), ('report', 'fmt')}
 
 
@@ -134,6 +138,33 @@ def test_planned_conflicts_and_bounded_response(roots):
     assert result['conflicts'][0]['kind'] == 'planned_symbol'
     assert result['truncated'] and len(result['conflicts']) == 1
     assert all(a['conflicts'] == 2 for a in result['agents'])
+
+
+def test_shared_graph_state_requires_a_write_and_keeps_reads_parallel(roots):
+    graph = Graph()
+    for name in ('load', 'view', 'save', 'state'):
+        graph.node(name, name, name + '.ts')
+    graph.edges = [('load', 'reads_state', 'state'), ('view', 'reads_state', 'state'),
+                   ('save', 'writes_state', 'state')]
+    result = orchestration.analyze({'api': roots['api']}, {'api': graph}, [
+        {'task': name, 'project': 'api', 'agent': name, 'symbols': [name]} for name in ('load', 'view', 'save')
+    ])
+    assert result['batches'] == [['load', 'view'], ['save']]
+    assert {tuple(c['tasks']) for c in result['conflicts'] if c['kind'] == 'shared_resource'} == {
+        ('load', 'save'), ('save', 'view')}
+
+
+def test_order_uses_full_unpaginated_graph_and_reports_only_actual_cycles(roots):
+    tasks = [{'task': name, 'agent': name, 'project': 'api', 'contracts': ['GET /orders/{id}'],
+              'depends_on': depends} for name, depends in (
+                  ('after', ['next']), ('next', ['start']), ('start', []), ('a', ['b']),
+                  ('b', ['a']), ('waiting', ['a']), ('parallel', []))]
+    result = orchestration.analyze(roots, {}, tasks, limit=1)
+    assert result['truncated']
+    assert result['cycles'] == [['a', 'b']]
+    assert result['blocked'] == ['a', 'b', 'waiting']
+    assert result['batches'] == [['start'], ['next'], ['after'], ['parallel']]
+    assert result['conflicts'][0]['kind'] == 'contract'
 
 
 @pytest.mark.parametrize('override', [{'files': ['../other.py']}, {'files': ['/etc/passwd']},

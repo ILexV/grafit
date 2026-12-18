@@ -1,7 +1,7 @@
 """Координация активных задач по явным декларациям, без доступа к сессиям агентов.
 
 Область анализа — только переданные проекты. Потребитель зависит от поставщика,
-совместная правка — отдельный сигнал, а не автоматически назначенный порядок работ.
+совместная правка разводит задачи по разным этапам без выдуманной зависимости.
 """
 from __future__ import annotations
 
@@ -51,6 +51,7 @@ class _Task:
     files: set[str]
     selectors: list[str]
     depends: list[str]
+    contracts: list[str] = field(default_factory=list)
     # Указание символа сужает область файла; перечисление файла не означает
     # одновременную правку всех его функций.
     scoped: set[str] = field(default_factory=set)
@@ -61,7 +62,7 @@ class _Task:
     partial: bool = False
 
 
-def _parse(roots, tasks, architecture, limit):
+def _parse(roots, tasks, architecture, limit, *, registration=False):
     if (not isinstance(roots, dict) or not 1 <= len(roots) <= 8
             or not isinstance(tasks, list) or len(tasks) > 32
             or type(limit) is not int or not 1 <= limit <= 100):
@@ -95,17 +96,23 @@ def _parse(roots, tasks, architecture, limit):
             raise ValueError('change: add, edit, read, rename, signature или delete')
         files = _list(row, 'files', 128)
         symbols = _list(row, 'symbols', 128)
-        count += len(files) + len(symbols)
-        if count > 128 or not (files or symbols):
-            raise ValueError('Укажи files или symbols для каждой задачи, суммарно до 128 целей')
+        claims = _list(row, 'contracts', 128)
+        if any(not re.fullmatch(r'[\w .:/{}@*+#-]{1,256}', c) or not c.strip()
+               or common.is_sensitive(c) or '://' in c for c in claims):
+            raise ValueError('Нужны имена контрактов без URL и параметров запроса')
+        count += len(files) + len(symbols) + len(claims)
+        if count > 128 or not (files or symbols or claims or registration):
+            raise ValueError('Укажи files, symbols или contracts для каждой задачи, суммарно до 128 целей')
         for s in symbols:
             if not s.strip() or len(s) > 512 or not s.isprintable() or common.is_sensitive(s):
                 raise ValueError('Недопустимый селектор символа')
             if not s.startswith('@id:') and (m := nav._FILE_SELECTOR.fullmatch(s)):
                 _path(m[1])
         plans[name] = _Task(name, agent, project, change, {_path(f) for f in files},
-                            list(dict.fromkeys(symbols)), _list(row, 'depends_on', 32))
-    if any(dep not in plans or dep == t.name for t in plans.values() for dep in t.depends):
+                            list(dict.fromkeys(symbols)), list(dict.fromkeys(_list(row, 'depends_on', 32))),
+                            list(dict.fromkeys(' '.join(c.split()) for c in claims)))
+    if any(not _NAME.fullmatch(dep) or (not registration and dep not in plans) or dep == t.name
+           for t in plans.values() for dep in t.depends):
         raise ValueError('depends_on: укажи другую задачу из этого запроса')
     return plans, modules
 
@@ -135,14 +142,14 @@ def _location(project, node):
             'label': label if _LABEL.fullmatch(label) else None}
 
 
-def _resolve(plans, graphs):
+def _resolve(plans, graphs, *, registration=False):
     # Кэш в пределах запроса: повторный селектор не требует нового обхода.
     cache = {}
     extra = 32
     active = None
     for t in plans.values():
         graph = graphs.get(t.project)
-        if graph is not None and active != t.project:
+        if graph is not None and not registration and active != t.project:
             common.use_layers(common.graph_name(t.project))
             active = t.project
         # Один явный файл ограничивает поиск одноимённых символов. Не сужаем
@@ -152,7 +159,13 @@ def _resolve(plans, graphs):
             selector = f'{scope}:{raw}' if scope and ':' not in raw else raw
             key = t.project, selector
             if key not in cache:
-                cache[key] = insights.risk(graph, selector) if graph is not None else {}
+                if registration and graph is not None:
+                    node = nav.resolve_node(graph, selector)
+                    if node and node['match'] != 'exact':
+                        node = None
+                    cache[key] = {'alternatives': True} if node and node['ambiguous'] else {'symbol': node}
+                else:
+                    cache[key] = insights.risk(graph, selector) if graph is not None else {}
             risk = cache[key]
             node = risk.get('symbol')
             if node and 'alternatives' not in risk and _valid_file(node['sf']):
@@ -160,7 +173,8 @@ def _resolve(plans, graphs):
                 t.scoped.add(node['sf'])
                 if node['id'] not in t.nodes:
                     t.nodes[node['id']] = _location(t.project, node)
-                    t.risks.append(risk)
+                    if not registration:
+                        t.risks.append(risk)
                 continue
             reason = 'ambiguous' if 'alternatives' in risk else 'unavailable' if graph is None else 'not_found'
             t.unresolved.append({'selector': selector, 'reason': reason})
@@ -170,7 +184,7 @@ def _resolve(plans, graphs):
                 t.scoped.add(sf)
                 if reason != 'ambiguous' and _LABEL.fullmatch(m[3]):
                     t.planned.add((sf, nav._bare(m[3]), int(m[2]) if m[2] else None))
-        if graph is None:
+        if graph is None or registration:
             continue
         # Для файлов без явных символов ищем потребителей файла и определений,
         # не приписывая агенту работу над каждой найденной функцией.
@@ -259,6 +273,20 @@ def _overlaps(plans, by_file):
             symbols[key].append(t.name)
             locations[key] = {'project': t.project, 'file': sf, 'label': label, 'line': line}
     shared, conflicts, exact = [], [], set()
+    claims = defaultdict(list)
+    for t in plans.values():
+        for contract in t.contracts:
+            claims[t.project, 'contract', contract].append(t.name)
+        for item in t.unresolved:
+            selector = item['selector']
+            if selector.startswith('@id:') or not nav._FILE_SELECTOR.fullmatch(selector):
+                claims[t.project, 'symbol', selector].append(t.name)
+    for (project, kind, target), names in claims.items():
+        if len(names) > 1:
+            shared.append({'project': project, 'kind': kind, 'target': target, 'tasks': names,
+                           'agents': sorted({plans[n].agent for n in names})})
+            for a, b in combinations((n for n in names if plans[n].change != 'read'), 2):
+                conflicts.append({'kind': kind, 'tasks': [a, b], 'project': project, 'target': target})
     for key, names in symbols.items():
         if len(names) < 2:
             continue
@@ -344,9 +372,110 @@ def _relations(plans, by_file, roots, overlay, limit):
     return impact, list(deps.values())
 
 
+def _resource_edges(plans, graphs):
+    """Общий идентификатор таблицы, поля или состояния важнее совпадения имён."""
+    grouped = defaultdict(lambda: defaultdict(dict))
+    for task in plans.values():
+        if task.change == 'read' or graphs.get(task.project) is None:
+            continue
+        for risk in task.risks:
+            node = risk['symbol']
+            grouped[task.project][node['id']][task.name] = node['sf']
+    rels = sorted(r for r in nav.DEPENDENCY_RELS if r.startswith(('reads_', 'writes_')))
+    for project, owners in grouped.items():
+        if len({name for group in owners.values() for name in group}) < 2:
+            continue
+        rows = common.query_all(graphs[project], nav._hop_query('out'), 'parent, m.id, rel',
+                                {'ids': list(owners), 'rels': rels, 'all': False})
+        for parent, relation, nid, _, _, sf in rows:
+            if not sf or _valid_file(sf):
+                for name, source in owners[parent].items():
+                    yield name, source, relation, nid
+
+
+def _shared_resources(plans, edges, conflicts):
+    access = defaultdict(dict)
+    for name, source, relation, token in edges:
+        if not token or not relation.startswith(('reads_', 'writes_')) or plans[name].change == 'read':
+            continue
+        owners = access[plans[name].project, token]
+        if name not in owners or relation.startswith('writes_'):
+            owners[name] = source, relation
+    seen = set()
+    for (project, _), owners in access.items():
+        for a, b in combinations(sorted(owners), 2):
+            left, right = owners[a], owners[b]
+            if (a, b) in seen or left[0] == right[0] or not any(
+                    rel.startswith('writes_') for rel in (left[1], right[1])):
+                continue
+            seen.add((a, b))
+            conflicts.append({'kind': 'shared_resource', 'tasks': [a, b], 'project': project,
+                              'files': [left[0], right[0]], 'relations': [left[1], right[1]]})
+
+
+def _schedule(plans, dependencies, conflicts):
+    """Kahn по готовым задачам; конфликт — нельзя параллельно, но направление не задано."""
+    needs = {name: set() for name in plans}
+    exclude = defaultdict(set)
+    for dep in dependencies:
+        needs[dep['from']].add(dep['to'])
+    for conflict in conflicts:
+        a, b = conflict['tasks']
+        exclude[a].add(b)
+        exclude[b].add(a)
+    batches = []
+    while needs:
+        busy, batch = set(), []
+        for name, wait in needs.items():
+            if not wait and name not in busy:
+                batch.append(name)
+                busy.update(exclude[name])
+        if not batch:
+            break
+        batches.append(batch)
+        for name in batch:
+            del needs[name]
+        for wait in needs.values():
+            wait.difference_update(batch)
+
+    # Заблокированные потомки и отсутствующие поставщики не являются участниками цикла.
+    reach = {}
+    for name in needs:
+        seen, todo = set(), [name]
+        while todo:
+            current = todo.pop()
+            if current not in seen:
+                seen.add(current)
+                todo.extend(needs.get(current, ()))
+        reach[name] = seen
+    cycles, grouped = [], set()
+    for name in needs:
+        if name not in grouped:
+            component = [n for n in needs if name in reach[n] and n in reach[name]]
+            if len(component) > 1 or name in needs[name]:
+                cycles.append(component)
+            grouped.update(component)
+    return {'order': [n for batch in batches for n in batch], 'batches': batches, 'cycles': cycles,
+            'blocked': list(needs), 'missing': sorted({n for wait in needs.values() for n in wait if n not in plans})}
+
+
+def _advice(plans, dependencies, conflicts):
+    for dep in dependencies:
+        a, b = dep['from'], dep['to']
+        if dep['relation'] == 'declared' or 'read' in (plans[a].change, plans[b].change):
+            continue
+        breaking = plans[b].change in _BREAKING
+        if not breaking and all(dep['source'][k] == dep['target'][k] for k in ('project', 'file')):
+            continue
+        conflicts.append({'kind': 'breaking_dependency' if breaking else 'semantic_dependency',
+                          'tasks': [a, b], 'relation': dep['relation'], 'source': dep['source'],
+                          'target': dep['target'], 'inferred': dep['inferred']})
+    return _schedule(plans, dependencies, conflicts)
+
+
 def analyze(roots: dict[str, Path], graphs: dict, tasks: list[dict], *,
             architecture: dict[str, dict[str, str]] | None = None, limit: int = 30) -> dict:
-    """Снимок совместной работы. task, agent, project обязательны; files и symbols
+    """Снимок совместной работы. task, agent, project обязательны; files, symbols и contracts
     задают область. change: edit (по умолчанию), add, delete, rename, signature или read.
     depends_on — ID задач запроса. architecture: проект → префикс пути → ID модуля.
     limit ограничивает каждую выдачу находок, но не перечень задач, агентов и индексов.
@@ -370,14 +499,12 @@ def analyze(roots: dict[str, Path], graphs: dict, tasks: list[dict], *,
             by_file[t.project, sf].append(t.name)
             overlay.mark(t.project, sf, t.name, 'touched')
         rows.append({'task': t.name, 'agent': t.agent, 'project': t.project, 'change': t.change,
-                     'files': sorted(t.files), 'symbols': list(t.nodes.values()), 'unresolved': t.unresolved})
+                     'files': sorted(t.files), 'symbols': list(t.nodes.values()), 'contracts': t.contracts,
+                     'unresolved': t.unresolved})
     shared, conflicts = _overlaps(plans, by_file)
     impact, dependencies = _relations(plans, by_file, roots, overlay, limit)
-    for dep in dependencies:
-        a, b = dep['from'], dep['to']
-        if dep['relation'] != 'declared' and plans[b].change in _BREAKING and plans[a].change != 'read':
-            conflicts.append({'kind': 'breaking_dependency', 'tasks': [a, b], 'relation': dep['relation'],
-                              'source': dep['source'], 'target': dep['target'], 'inferred': dep['inferred']})
+    _shared_resources(plans, _resource_edges(plans, graphs), conflicts)
+    advice = _advice(plans, dependencies, conflicts)
     duplicates, partial = copies(roots, graphs, plans.values(), limit)
     conflict_counts = defaultdict(int)
     for conflict in conflicts:
@@ -388,7 +515,7 @@ def analyze(roots: dict[str, Path], graphs: dict, tasks: list[dict], *,
               'symbols': len({(plans[n].project, i) for n in names for i in plans[n].nodes}),
               'conflicts': conflict_counts[agent]}
              for agent, names in agents.items()]
-    return {'indexes': _indexes(roots, graphs), 'tasks': rows, 'agents': stats, 'impact': impact,
+    return {**advice, 'indexes': _indexes(roots, graphs), 'tasks': rows, 'agents': stats, 'impact': impact,
             'shared': shared[:limit], 'conflicts': conflicts[:limit], 'dependencies': dependencies[:limit],
             'duplicates': duplicates, 'overlay': overlay.result(),
             'truncated': partial or overlay.partial or any(i['truncated'] for i in impact.values())

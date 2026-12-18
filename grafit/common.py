@@ -84,16 +84,23 @@ def load_config() -> dict | None:
 
 
 def save_config(cfg: dict) -> None:
-    HOME.mkdir(parents=True, exist_ok=True)
-    CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False))
+    atomic_json(CONFIG_PATH, cfg)
 
 
 def update_config(**kw) -> dict:
     """Слить ключи в config.json, не затирая остальные (напр. embed_url ↔ model/dim)."""
-    cfg = load_config() or {}
-    cfg.update({k: v for k, v in kw.items() if v is not None})
-    save_config(cfg)
-    return cfg
+    with metadata_lock():
+        cfg = load_config() or {}
+        cfg.update({k: v for k, v in kw.items() if v is not None})
+        save_config(cfg)
+        return cfg
+
+
+def check_vectors(name: str, cfg: dict, meta: dict) -> None:
+    """A model switch is published one graph at a time; never mix vector spaces."""
+    for key in ("model", "dim", "fastembed"):
+        if cfg.get(key) and meta.get(key) and cfg[key] != meta[key]:
+            raise ValueError(f"Граф {name}: несовместимый {key}. Обнови индекс: grafit load --graph {name} --force")
 
 
 def now_iso() -> str:
@@ -620,12 +627,9 @@ def freshness_report(name: str, live_root=None) -> str:
 
 def embed_url() -> str | None:
     """URL общего сервиса эмбеддингов: env GRAFIT_EMBED_URL приоритетнее config.json."""
-    url = os.environ.get("GRAFIT_EMBED_URL")
-    if url:
-        return url.rstrip("/")
-    cfg = load_config() or {}
-    u = cfg.get("embed_url")
-    return u.rstrip("/") if u else None
+    from . import offline
+    url = os.environ.get("GRAFIT_EMBED_URL") or (load_config() or {}).get("embed_url")
+    return offline.service_url(url.rstrip("/")) if url else None
 
 
 class RemoteEmbedder:
@@ -654,7 +658,8 @@ class RemoteEmbedder:
             req = urllib.request.Request(
                 self.url + "/embed", data=payload,
                 headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            from . import offline
+            with offline.open_http(req, timeout=self.timeout) as r:
                 data = _json.loads(r.read())
             for v in data["embeddings"]:
                 yield np.asarray(v, dtype="float32")
@@ -663,9 +668,9 @@ class RemoteEmbedder:
 def _probe_embed(url: str, timeout: float = 3.0) -> dict | None:
     """GET /health общего сервиса. None, если недоступен."""
     import json as _json
-    import urllib.request
+    from . import offline
     try:
-        with urllib.request.urlopen(url.rstrip("/") + "/health", timeout=timeout) as r:
+        with offline.open_http(url.rstrip("/") + "/health", timeout=timeout) as r:
             return _json.loads(r.read())
     except Exception:
         return None
@@ -704,10 +709,14 @@ def make_embedder(model_name: str, threads: int = 4):
         else:
             return RemoteEmbedder(url, model_name)
     from fastembed import TextEmbedding
-    return TextEmbedding(model_name=model_name, threads=threads)
+    from . import offline
+    return TextEmbedding(model_name=model_name, threads=threads, **offline.model_kwargs())
 
 
 def pick_model() -> str:
+    from . import offline
+    if prepared := offline.prepared_model():
+        return prepared
     from fastembed import TextEmbedding
     supported = {m["model"] for m in TextEmbedding.list_supported_models()}
     for name in PREFERRED:
@@ -720,6 +729,8 @@ def pick_model() -> str:
 
 
 def connect(host: str, port: int):
+    from . import offline
+    offline.require_local(host)
     from falkordb import FalkorDB
     return FalkorDB(host=host, port=port)
 
@@ -892,6 +903,8 @@ def _emb_key(model: str) -> str:
 
 def emb_redis(host: str, port: int):
     """Бинарный redis-клиент к тому же FalkorDB (None при недоступности — кэш просто off)."""
+    from . import offline
+    offline.require_local(host)
     try:
         import redis
         c = redis.Redis(host=host, port=port, decode_responses=False)

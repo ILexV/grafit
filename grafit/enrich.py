@@ -5,7 +5,6 @@
 """
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 import re
@@ -75,6 +74,7 @@ def _configs(root, files, patterns):
 
 
 def _analyze(root, files, patterns):
+    from . import _ts_worker
     runtime = _runtime(root)
     if not runtime:
         common.log('Нет доверенного Node.js/TypeScript JS API — вызовы остаются из graphify.')
@@ -89,11 +89,7 @@ def _analyze(root, files, patterns):
         payload['lib'] = _read(lib)
     try:
         # Не наследуем NODE_OPTIONS (--require/--import), NODE_PATH и cwd проекта.
-        proc = subprocess.run([node, '--max-old-space-size=1536', script, library],
-                              input=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              cwd='/', env={}, timeout=90, check=True)
-        return json.loads(proc.stdout)
+        return _ts_worker.analyze(root, node, script, library, payload)
     except (OSError, subprocess.SubprocessError, ValueError):
         common.log('Не удалось разобрать вызовы TypeScript — оставлены связи graphify.')
         return None

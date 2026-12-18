@@ -30,7 +30,7 @@ def hit(name, row, res, changed):
               'location': loc, 'changed': sf in changed,
               'score': round(1 - dist, 5) if dist is not None else None,
               'reasons': res.get('reasons', {}).get(nid, []),
-              'quality': search.result_quality(res)}
+              'quality': res.get('qualities', {}).get(nid) or search.result_quality(res)}
     for key in ('contracts', 'copies'):
         note = res.get(key, {}).get(nid)
         if note:
@@ -92,54 +92,59 @@ def _tokenizer(path, mtime):
     return encoder
 
 
-def context(items, freshness, token_budget, *, detail='full', seen=()):
-    """Проверяем сериализованный JSON целиком: BPE объединяет токены на границах полей."""
-    if not 128 <= token_budget <= 64000:
-        raise ValueError('token_budget: 128…64000')
-    path = os.environ.get('GRAFIT_TOKENIZER')
-    encoder = _tokenizer(path, os.stat(path).st_mtime_ns) if path else None
-    result = {'items': [], 'truncated': False, 'budget_unit': 'tokens' if encoder else 'bytes'}
+_CORE = ('project', 'file', 'location', 'label', 'changed', 'node_id')
+_DETAILS = ('risk', 'tests', 'contracts', 'neighbors', 'snippet', 'reasons')
 
-    def fits(data=None):
-        if data is None:
-            data = compact(result)
-        return (len(encoder.encode(data, add_special_tokens=False).ids) if encoder
-                else len(data.encode('utf-8'))) <= token_budget
 
-    details = ('risk', 'tests', 'contracts', 'neighbors', 'snippet', 'reasons')
-    known = set(seen)
+def _prepare(items, detail, known, result):
     accepted = []
     for row in items:
-        core = {k: row[k] for k in ('project', 'file', 'location', 'label', 'changed', 'node_id')}
-        fields = {key: row[key] for key in details if row.get(key)}
+        core = {k: row[k] for k in _CORE}
+        fields = {key: row[key] for key in _DETAILS if row.get(key)}
         digest = hashlib.sha256(compact([detail, core, fields]).encode()).hexdigest()[:24]
         if digest in known:
             result['unchanged'] = result.get('unchanged', 0) + 1
             continue
         accepted.append((core, fields, digest))
+    return accepted
+
+
+def _pack(accepted, freshness, result, render, details=_DETAILS, *, prefer_refs=False):
+    """render возвращает готовую строку или None. Учитываем BPE на границах полей JSON."""
     result['items'] = [c for c, _, _ in accepted]
     # Наиболее частый случай: одна токенизация всего ответа вместо одной на каждое поле.
     result['freshness'] = freshness
     for core, fields, digest in accepted:
-        core.update(fields)
+        for key in details:
+            if key in fields:
+                core[key] = fields[key]
         core['ref'] = digest
-    full = compact(result)
-    if fits(full):
+    full = render()
+    if full is not None:
         return full
     del result['freshness']
+    result['truncated'] = True
+    if prefer_refs:
+        # В сессии важнее законченные карточки: при следующем вызове их не придётся
+        # передавать повторно. Если не помещается ни одна, оставляем приоритетные поля.
+        while accepted:
+            payload = render()
+            if payload is not None:
+                return payload
+            if len(accepted) == 1:
+                break
+            accepted.pop()
+            result['items'].pop()
     for core, fields, _ in accepted:
         del core['ref']
         for key in fields:
             del core[key]
-    if not fits():
-        result['truncated'] = True
-        while accepted and not fits():
-            accepted.pop()
-            result['items'].pop()
+    while accepted and render() is None:
+        accepted.pop()
+        result['items'].pop()
     result['freshness'] = freshness
-    if not fits():
+    if render() is None:
         del result['freshness']
-        result['truncated'] = True
     for key in (*details, 'ref'):
         for core, fields, digest in accepted:
             if key == 'ref':
@@ -151,36 +156,65 @@ def context(items, freshness, token_budget, *, detail='full', seen=()):
                 core[key] = fields[key]
             else:
                 continue
-            if not fits():
+            if render() is None:
                 del core[key]
-                result['truncated'] = True
-    return compact(result)
+    payload = render()
+    if payload is None:
+        raise ValueError('token_budget слишком мал для служебных полей ответа')
+    return payload
+
+
+def context(items, freshness, token_budget, *, detail='full', seen=()):
+    if not 128 <= token_budget <= 64000:
+        raise ValueError('token_budget: 128…64000')
+    path = os.environ.get('GRAFIT_TOKENIZER')
+    encoder = _tokenizer(path, os.stat(path).st_mtime_ns) if path else None
+    result = {'items': [], 'truncated': False, 'budget_unit': 'tokens' if encoder else 'bytes'}
+
+    def render():
+        data = compact(result)
+        size = len(encoder.encode(data, add_special_tokens=False).ids) if encoder else len(data.encode())
+        return data if size <= token_budget else None
+
+    return _pack(_prepare(items, detail, set(seen), result), freshness, result, render)
 
 
 def feedback(name: str, question: str, node_id: str, useful: bool):
     """Отдельный opt-in журнал разметки: не сохраняем ни исходники, ни текст запроса."""
-    if not question.strip() or not node_id or len(node_id) > 1024:
+    if not question.strip():
         raise ValueError('Нужен запрос и node_id из выдачи')
+    return feedback_hashed(name, question_hash(question), node_id, useful)
+
+
+def question_hash(question):
+    return hashlib.sha256(' '.join(question.casefold().split()).encode()).hexdigest()
+
+
+def feedback_hashed(name, query_hash, node_id, useful):
+    """Одна и та же явная оценка при ручной разметке и подтверждении рекомендации."""
+    if not node_id or len(node_id) > 1024 or type(useful) is not bool:
+        raise ValueError('Нужен node_id из выдачи и булева оценка')
     record = {'project': name, 'ts': common.now_iso(), 'useful': useful,
-              'query_hash': hashlib.sha256(' '.join(question.casefold().split()).encode()).hexdigest(),
-              'node_id': node_id}
+              'query_hash': query_hash, 'node_id': node_id}
     common.HOME.mkdir(exist_ok=True, parents=True)
-    fd = os.open(common.HOME / 'feedback.jsonl', os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    fd = os.open(common.HOME / 'feedback.jsonl',
+                 os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     with os.fdopen(fd, 'a', encoding='utf-8') as f:
         f.write(compact(record) + '\n')
     return record
 
 
-def feedback_stats(name):
-    path = common.HOME / 'feedback.jsonl'
+def feedback_votes(name):
+    from .telemetry import _tail
     votes = {}
-    if path.is_file() and not path.is_symlink():
-        with path.open(encoding='utf-8') as f:
-            for line in f:
-                try:
-                    r = json.loads(line)
-                    if r['project'] == name:
-                        votes[r['query_hash'], r['node_id']] = r['useful']
-                except (ValueError, KeyError, TypeError):
-                    continue
-    return {'rated': len(votes), 'useful': sum(v is True for v in votes.values())}
+    for r in _tail(common.HOME / 'feedback.jsonl', limit=None):
+        query, node = r.get('query_hash'), r.get('node_id')
+        if (r.get('project') == name and type(r.get('useful')) is bool
+                and isinstance(query, str) and len(query) == 64 and isinstance(node, str) and 0 < len(node) <= 1024):
+            votes[query, node] = r['useful']
+    return votes
+
+
+def feedback_stats(name):
+    votes = feedback_votes(name)
+    return {'rated': len(votes), 'useful': sum(votes.values())}

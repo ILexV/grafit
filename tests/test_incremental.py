@@ -6,10 +6,11 @@ import os
 import subprocess
 import time
 from contextvars import ContextVar
+from types import SimpleNamespace
 
 import pytest
 
-from grafit import common, incremental, index
+from grafit import _archives, common, incremental, index
 
 
 def test_degenerate_graph_and_mass_changes_require_rebuild():
@@ -123,6 +124,29 @@ def test_delta_matches_rebuild_preserves_other_records_and_indexes(project):
     assert graph.query("MATCH (n:Entity {id:'hub'}) RETURN n.community_label").result_set == [["новая метка"]]
     assert load(updated, [link])["incremental"]
     assert _read_graph(graph)[1] == [["hub", "keep", "calls", 1]]
+
+
+def test_restored_graph_preserves_indexes_and_accepts_next_delta(project, isolated_db, tmp_path):
+    graph, out, load = project
+    db, host, port = isolated_db
+    nodes = [{"id": "a", "label": "newlabel"}, {"id": "b", "label": "caller"}]
+    links = [{"source": "b", "target": "a", "relation": "calls", "weight": 2}]
+    name = load(nodes, links)["graph"]
+    common.save_registry({name: str(out.parent)})
+    expected = _read_graph(graph)
+    args = SimpleNamespace(host=host, port=port, archive=tmp_path / "snapshot.zip",
+                           config_only=False, apply=True)
+    _archives.backup(args)
+    load(nodes[1:], [])
+    _archives.restore(args)
+    assert _read_graph(graph) == expected
+    assert graph.query("CALL db.idx.fulltext.queryNodes('Entity','newlabel') YIELD node "
+                       "RETURN node.id").result_set == [["a"]]
+    assert graph.query("CALL db.idx.vector.queryNodes('Entity','embedding',1,vecf32([0,1,0,0])) "
+                       "YIELD node RETURN node.id").result_set == [["a"]]
+    assert not any(key.startswith("grafit_restore_") for key in _archives.live_graphs(db))
+    assert load(nodes, [])["incremental"]
+    assert _read_graph(graph) == (expected[0], [])
 
 
 def test_body_only_change_and_new_ignore_survive_evicted_vectors(project, monkeypatch):

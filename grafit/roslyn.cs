@@ -10,47 +10,52 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 
-record Project(int[] Files, int[] Refs, bool Implicit);
-record Input(string[] Files, Project[] Projects, string DI);
+record Project(int[] Files, int[] Refs, bool Implicit, bool Analyze);
+record Input(string[] Files, Project[] Projects, string DI, string[] SetNames);
 
-static class Graph
+sealed class Graph
 {
     const int MaxNodes = 80000, MaxEdges = 250000;
-    static readonly List<object[]> Nodes = new();
-    static readonly List<object[]> Links = new();
-    static readonly HashSet<(int, int, string)> Edges = new();
-    static readonly Dictionary<(SyntaxTree, int), int> Ids = new();
     static readonly Dictionary<SyntaxTree, int> Files = new();
-    static readonly Dictionary<SyntaxTree, int> Projects = new();
-    static readonly Dictionary<int, List<(int Project, INamedTypeSymbol Impl)>> Implementations = new();
-    static readonly List<(int Owner, int Project, IMethodSymbol Method)> Dispatch = new();
     static readonly HashSet<string> SetNames = new();
-    static readonly HashSet<int> Sets = new();
-    static readonly List<(int Entity, SyntaxNode Site, string Name)> Conventions = new();
-    static readonly HashSet<int> Mapped = new();
-    static readonly Dictionary<(int, string), int> Tables = new();
-    static readonly List<(int Owner, SyntaxNode Site, string Name, bool Bound)> Migrations = new();
-    static Project[] Scopes;
+    static int TotalNodes, TotalEdges;
     static bool Truncated;
 
-    static int Add(SyntaxNode site, string label)
+    // Локальные номера узлов. Межпроектные выводы (DI, таблицы) собираются
+    // из фактов всех проектов при каждой загрузке, в том числе при попадании в кэш.
+    readonly List<object[]> Nodes = new(), Links = new(), Implementations = new(), Dispatch = new(),
+                            Conventions = new(), Migrations = new();
+    readonly HashSet<(int, int, string)> Edges = new();
+    readonly Dictionary<(SyntaxTree, int), int> Ids = new();
+    readonly HashSet<(int, int, string)> Registrations = new();
+    readonly Dictionary<string, int> Tables = new();
+
+    static object[] Site(SyntaxNode site, string label)
     {
-        if (Nodes.Count >= MaxNodes || label.Length > 180) { Truncated = true; return -1; }
         var lines = site.GetLocation().GetLineSpan(); // физические строки, не #line
-        Nodes.Add(new object[] { Files[site.SyntaxTree], lines.StartLinePosition.Line + 1,
-                                  lines.EndLinePosition.Line + 1, site.SpanStart, label });
+        return new object[] { Files[site.SyntaxTree], lines.StartLinePosition.Line + 1,
+                              lines.EndLinePosition.Line + 1, site.SpanStart, label };
+    }
+
+    int Add(SyntaxNode site, string label)
+    {
+        if (TotalNodes >= MaxNodes || label.Length > 180) { Truncated = true; return -1; }
+        Nodes.Add(Site(site, label));
+        TotalNodes++;
         return Nodes.Count - 1;
     }
 
-    static void Edge(int from, int to, string relation, bool bound = true)
+    void Edge(int from, int to, string relation, bool bound = true)
     {
         if (from < 0 || to < 0 || from == to) return;
-        if (Links.Count >= MaxEdges) { Truncated = true; return; }
+        if (TotalEdges >= MaxEdges) { Truncated = true; return; }
         if (!bound) relation += "_inferred";
-        if (Edges.Add((from, to, relation))) Links.Add(new object[] { from, to, relation });
+        if (!Edges.Add((from, to, relation))) return;
+        Links.Add(new object[] { from, to, relation });
+        TotalEdges++;
     }
 
-    static int Id(ISymbol symbol)
+    int Id(ISymbol symbol)
     {
         if (symbol is null || symbol is IErrorTypeSymbol) return -1;
         if (symbol is IMethodSymbol method)
@@ -75,7 +80,7 @@ static class Graph
         return id;
     }
 
-    static int Owner(SemanticModel model, SyntaxNode site)
+    int Owner(SemanticModel model, SyntaxNode site)
     {
         var owner = model.GetEnclosingSymbol(site.SpanStart);
         while (owner is IMethodSymbol { MethodKind: MethodKind.AnonymousFunction })
@@ -110,21 +115,14 @@ static class Graph
         return name != null && schema != null ? schema + "." + name : name;
     }
 
-    static int Table(SyntaxNode site, string name)
-    {
-        var key = (Projects[site.SyntaxTree], name);
-        if (!Tables.TryGetValue(key, out var id)) Tables[key] = id = Add(site, "Table " + name);
-        return id;
-    }
-
-    static void Map(int entity, SyntaxNode site, string name, bool bound)
+    void Map(int entity, SyntaxNode site, string name, bool bound)
     {
         if (entity < 0 || name == null) return;
-        Mapped.Add(entity);
-        Edge(entity, Table(site, name), "ef_table", bound);
+        if (!Tables.TryGetValue(name, out var id)) Tables[name] = id = Add(site, "Table " + name);
+        Edge(entity, id, "ef_table", bound);
     }
 
-    static void Declare(SemanticModel model, TypeDeclarationSyntax declaration)
+    void Declare(SemanticModel model, TypeDeclarationSyntax declaration)
     {
         var type = model.GetDeclaredSymbol(declaration);
         if (type == null) return;
@@ -160,19 +158,20 @@ static class Graph
         }
     }
 
-    static void DbSet(SemanticModel model, PropertyDeclarationSyntax property)
+    void DbSet(SemanticModel model, PropertyDeclarationSyntax property)
     {
         var member = model.GetDeclaredSymbol(property);
         if (member?.Type is not INamedTypeSymbol { Name: "DbSet", TypeArguments.Length: 1 } set) return;
         int id = Id(member), entity = Id(set.TypeArguments[0]);
-        Sets.Add(id);
         SetNames.Add(member.Name);
         Edge(Id(member.ContainingType), id, "ef_dbset", Known(set));
         Edge(id, entity, "ef_entity", Known(set));
-        Conventions.Add((entity, property, member.Name));
+        Conventions.Add(new object[] { entity, Site(property, member.Name) });
     }
 
-    static void Register(SemanticModel model, InvocationExpressionSyntax call, SimpleNameSyntax name,
+    static string Contract(INamedTypeSymbol type) => type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+
+    void Register(SemanticModel model, InvocationExpressionSyntax call, SimpleNameSyntax name,
                          ITypeSymbol receiver, IMethodSymbol method)
     {
         var args = call.ArgumentList.Arguments;
@@ -209,13 +208,18 @@ static class Graph
         int key = Id(contract);
         if (key < 0 || Id(impl) < 0 || !impl.AllInterfaces.Contains(contract, SymbolEqualityComparer.Default)) return;
         Edge(key, Id(impl), "di_registers", bound);
-        if (!Implementations.TryGetValue(key, out var list)) Implementations[key] = list = new();
-        int project = Projects[call.SyntaxTree];
-        if (list.Count < 64 && !list.Any(x => x.Project == project && SymbolEqualityComparer.Default.Equals(x.Impl, impl)))
-            list.Add((project, impl));
+        var signature = Contract(contract);
+        if (!Registrations.Add((key, Id(impl), signature))) return;
+        foreach (var member in contract.GetMembers().OfType<IMethodSymbol>())
+        {
+            if (member.MethodKind != MethodKind.Ordinary) continue;
+            int target = Id(impl.FindImplementationForInterfaceMember(member));
+            int methodId = Id(member);
+            if (target >= 0 && methodId >= 0) Implementations.Add(new object[] { methodId, target, signature });
+        }
     }
 
-    static void Invocation(SemanticModel model, InvocationExpressionSyntax call)
+    void Invocation(SemanticModel model, InvocationExpressionSyntax call)
     {
         var target = model.GetSymbolInfo(call).Symbol as IMethodSymbol;
         var member = call.Expression as MemberAccessExpressionSyntax;
@@ -224,8 +228,8 @@ static class Graph
         if (target != null)
         {
             Edge(owner, Id(target), "calls_roslyn");
-            if (target.ContainingType?.TypeKind == TypeKind.Interface && Id(target) >= 0)
-                Dispatch.Add((owner, Projects[call.SyntaxTree], target));
+            if (owner >= 0 && target.ContainingType?.TypeKind == TypeKind.Interface && Id(target) >= 0)
+                Dispatch.Add(new object[] { owner, Id(target), Contract(target.ContainingType) });
         }
         if (name == null) return;
         var args = call.ArgumentList.Arguments;
@@ -263,45 +267,23 @@ static class Graph
                 if (!Is(Receiver(), "MigrationBuilder")) break;
                 bool table = verb.EndsWith("Table", StringComparison.Ordinal);
                 var tableName = TableName(args, table ? "name" : "table", table || verb.EndsWith("Data") ? 0 : 1);
-                if (tableName != null) Migrations.Add((owner, call, tableName, target != null));
+                if (tableName != null && owner >= 0)
+                    Migrations.Add(new object[] { owner, Site(call, tableName), target != null });
                 break;
-        }
-    }
-
-    static void Connect()
-    {
-        // Контейнеры независимых приложений могут регистрировать разные реализации общего интерфейса.
-        foreach (var (owner, caller, method) in Dispatch)
-            if (Implementations.TryGetValue(Id(method.ContainingType), out var implementations))
-                foreach (var (project, impl) in implementations)
-                    if (project == caller || Scopes[project].Refs.Contains(caller) || Scopes[caller].Refs.Contains(project))
-                        Edge(owner, Id(impl.FindImplementationForInterfaceMember(method)), "calls_inferred");
-        foreach (var (entity, site, name) in Conventions)
-            if (entity >= 0 && !Mapped.Contains(entity)) Edge(entity, Table(site, name), "ef_table", false);
-        foreach (var (owner, site, name, bound) in Migrations)
-        {
-            int project = Projects[site.SyntaxTree];
-            if (!Tables.TryGetValue((project, name), out int table))
-            {
-                var candidates = Scopes[project].Refs.Select(p => Tables.GetValueOrDefault((p, name), -1))
-                    .Where(n => n >= 0).Take(2).ToArray();
-                table = candidates.Length == 1 ? candidates[0] : Table(site, name);
-            }
-            Edge(owner, table, "ef_migration", bound);
         }
     }
 
     static void Main()
     {
         var input = JsonSerializer.Deserialize<Input>(Console.OpenStandardInput());
-        Scopes = input.Projects;
+        SetNames.UnionWith(input.SetNames);
         var framework = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")).Split(Path.PathSeparator)
             .Where(p => Path.GetFileName(p).StartsWith("System.") || Path.GetFileName(p) == "netstandard.dll")
             .Select(p => MetadataReference.CreateFromFile(p)).ToList();
         if (input.DI != null) framework.Add(MetadataReference.CreateFromFile(input.DI));
         var projects = new List<MetadataReference>();
-        var models = new List<SemanticModel>();
-        foreach (var project in Scopes)
+        var parts = new List<object>();
+        foreach (var project in input.Projects)
         {
             var trees = new List<SyntaxTree>();
             foreach (var index in project.Files)
@@ -309,7 +291,6 @@ static class Graph
                 var tree = CSharpSyntaxTree.ParseText(input.Files[index]);
                 input.Files[index] = null;
                 Files.Add(tree, index);
-                Projects.Add(tree, projects.Count);
                 trees.Add(tree);
             }
             if (project.Implicit) trees.Add(CSharpSyntaxTree.ParseText(
@@ -319,22 +300,29 @@ static class Graph
                 framework.Concat(project.Refs.Select(index => projects[index])),
                 new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
             projects.Add(compilation.ToMetadataReference());
-            foreach (var tree in trees.Where(Files.ContainsKey))
+            if (project.Analyze) parts.Add(new Graph().Analyze(compilation, trees));
+        }
+        JsonSerializer.Serialize(Console.OpenStandardOutput(), new { Parts = parts, Truncated });
+    }
+
+    object Analyze(CSharpCompilation compilation, List<SyntaxTree> trees)
+    {
+        var models = new List<SemanticModel>();
+        foreach (var tree in trees.Where(Files.ContainsKey))
+        {
+            var model = compilation.GetSemanticModel(tree);
+            models.Add(model);
+            foreach (var node in tree.GetRoot().DescendantNodes(n => n is not BlockSyntax))
             {
-                var model = compilation.GetSemanticModel(tree);
-                models.Add(model);
-                foreach (var node in tree.GetRoot().DescendantNodes(n => n is not BlockSyntax))
-                {
-                    if (node is TypeDeclarationSyntax type) Declare(model, type);
-                    if (node is PropertyDeclarationSyntax property) DbSet(model, property);
-                }
+                if (node is TypeDeclarationSyntax type) Declare(model, type);
+                if (node is PropertyDeclarationSyntax property) DbSet(model, property);
             }
         }
         foreach (var model in models)
         {
             foreach (var node in model.SyntaxTree.GetRoot().DescendantNodes())
             {
-                if (Links.Count >= MaxEdges || Nodes.Count >= MaxNodes) { Truncated = true; break; }
+                if (TotalEdges >= MaxEdges || TotalNodes >= MaxNodes) { Truncated = true; break; }
                 switch (node)
                 {
                     case InvocationExpressionSyntax call: Invocation(model, call); break;
@@ -342,13 +330,13 @@ static class Graph
                         Edge(Owner(model, creation), Id(model.GetSymbolInfo(creation).Symbol), "calls_roslyn");
                         break;
                     case IdentifierNameSyntax name when SetNames.Contains(name.Identifier.ValueText):
-                        if (model.GetSymbolInfo(name).Symbol is IPropertySymbol property && Sets.Contains(Id(property)))
+                        if (model.GetSymbolInfo(name).Symbol is IPropertySymbol
+                            { Type: INamedTypeSymbol { Name: "DbSet", TypeArguments.Length: 1 } } property)
                             Edge(Owner(model, name), Id(property), "ef_access");
                         break;
                 }
             }
         }
-        Connect();
-        JsonSerializer.Serialize(Console.OpenStandardOutput(), new { Nodes, Links, Truncated });
+        return new { Nodes, Links, Implementations, Dispatch, Conventions, Migrations };
     }
 }

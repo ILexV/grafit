@@ -122,7 +122,8 @@ def _read_blobs(root: Path, ids: list[bytes], budget: int) -> dict[bytes, bytes]
     return found
 
 
-def sources(root: Path, diff: Comparison, paths: dict[str, Path], page: list[str], patterns: list[str]):
+def sources(root: Path, diff: Comparison, paths: dict[str, Path], page: list[str], patterns: list[str],
+            *, preferred=()):
     """Сначала страница, затем остальной diff (переносы), потом окружение (циклы/клиенты)."""
     wanted = [sf for sf in dict.fromkeys([*page, *paths]) if decls.supported(sf)]
     if not wanted:
@@ -130,6 +131,8 @@ def sources(root: Path, diff: Comparison, paths: dict[str, Path], page: list[str
     selected = {sf: diff.blobs[sf] for sf in wanted[:_SCAN_FILES] if sf in diff.blobs}
     partial = len(wanted) > len(selected)
     if len(selected) < _SCAN_FILES:
+        priority = set(preferred) - diff.changes.keys()
+        others = {}
         for row in git(root, "ls-tree", "-r", "-z", diff.base, "--", ".").split(b"\0"):
             if not row.startswith(b"100"):
                 continue
@@ -138,11 +141,22 @@ def sources(root: Path, diff: Comparison, paths: dict[str, Path], page: list[str
             if (sf in diff.changes or not sf.isprintable() or not decls.supported(sf)
                     or sf.startswith("graphify-out/") or common.is_sensitive(sf) or common.is_ignored(sf, patterns)):
                 continue
-            if len(selected) >= _SCAN_FILES:
+            if len(selected) >= _SCAN_FILES or (not priority and len(selected) + len(others) >= _SCAN_FILES):
                 partial = True
                 break
             oid = info.split()[2]
-            selected[sf] = (oid, oid)
+            if sf in priority:
+                priority.remove(sf)
+                selected[sf] = (oid, oid)
+            elif len(selected) + len(others) < _SCAN_FILES:
+                others[sf] = (oid, oid)
+            else:
+                partial = True
+        for sf, pair in others.items():
+            if len(selected) >= _SCAN_FILES:
+                partial = True
+                break
+            selected[sf] = pair
     else:
         partial = True
     ids = dict.fromkeys(oid for pair in selected.values() for oid in pair if oid.strip(b"0"))

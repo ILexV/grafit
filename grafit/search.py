@@ -4,6 +4,7 @@
 5=community_label 6=text 7=score (косинусная дистанция вектора; None — только лексика).
 """
 from __future__ import annotations
+import math
 import os
 from . import common, query_cache, ranking
 
@@ -18,11 +19,11 @@ _COLS = ("node.id, node.label, node.file_type, node.source_file, "
 _VEC_Q = (f"CALL db.idx.vector.queryNodes('Entity','embedding',$cand, vecf32($q)) "
           f"YIELD node, score RETURN {_COLS}")
 _LEX_Q = (f"CALL db.idx.fulltext.queryNodes('Entity', $q) "
-          f"YIELD node, score RETURN {_COLS} ORDER BY score DESC LIMIT $cand")
+          f"YIELD node, score RETURN {_COLS} ORDER BY score DESC, node.id LIMIT $cand")
 _LINK_Q = ("MATCH (n:Entity)-[r:LINK]-(node:Entity) WHERE n.id IN $ids "
            "AND r.relation IN $rels RETURN DISTINCT r.relation, n.id, "
            "node.id, node.label, node.file_type, node.source_file, node.source_location, "
-           "node.community_label, node.text LIMIT $lim")
+           "node.community_label, node.text ORDER BY n.id, node.id, r.relation LIMIT $lim")
 
 
 def get_embedder(cfg, threads=4):
@@ -44,16 +45,22 @@ def embed_query(model, cfg, question):
     return query_cache.cached("vector", key, compute)
 
 
-def get_reranker(threads=4):
+def get_reranker(threads=4, model_name=None, prepared=False):
+    from . import offline
+    if offline.enabled() and not offline.has_reranker():
+        return None, None
     try:
         from fastembed.rerank.cross_encoder import TextCrossEncoder
         sup = {m["model"] for m in TextCrossEncoder.list_supported_models()}
     except Exception:
         return None, None
-    name = next((n for n in _RERANK_PREF if n in sup), None) or next(iter(sup), None)
-    if not name:
+    name = model_name or next((n for n in _RERANK_PREF if n in sup), None) or min(sup, default=None)
+    if not name or name not in sup:
         return None, None
-    return TextCrossEncoder(model_name=name, threads=threads), name
+    options = offline.model_kwargs()
+    if prepared:
+        options.update(cache_dir=offline.cache(), local_files_only=True)
+    return TextCrossEncoder(model_name=name, threads=threads, **options), name
 
 
 def _lexical(graph, query, cand):
@@ -91,7 +98,7 @@ def _neighborhood(graph, query, by_id, evidence, allowed):
                               len(evidence[i].hits)), reverse=True)
     rows = graph.query(_LINK_Q, params={
         "ids": seeds[:12], "lim": 120,
-        "rels": ["calls", "calls_ts", "method", "defines", "contains", "implements", "inherits"],
+        "rels": ["calls", "calls_ts", "calls_roslyn", "method", "defines", "contains", "implements", "inherits"],
     }).result_set
     links = {}
     for rel, src, *row in rows:
@@ -127,14 +134,42 @@ BG_POOL = 40
 VEC_POOL = 240
 
 
-def match_quality(dist, bg=None) -> str:
+def _thresholds(bg, project, language, config):
+    """Текущий фон именно этого графа, среза и запроса. Не обучаемся на кликах."""
+    limits = {"strong": STRONG_DIST, "none": NONE_DIST, "gap": STRONG_GAP}
+    if not language:
+        return limits
+    model = config.get("model") or ""
+    if bg is not None:
+        # Не переносим узкую шкалу e5 на другие модели. На e5 даём фону
+        # только небольшую поправку: даже явный выброс не делает шум релевантным.
+        e5 = config.get("is_e5", not model or "e5" in model.lower())
+        span = .012 if e5 else .55
+        delta = max(-STRONG_DIST, -span, min(span, (bg - NONE_DIST) * (.25 if e5 else .9)))
+        scale = max(1., (NONE_DIST + delta) / NONE_DIST) if NONE_DIST > 0 else 1.
+        limits.update(none=NONE_DIST + delta,
+                      strong=max(0., NONE_DIST + delta - (NONE_DIST - STRONG_DIST) * scale),
+                      gap=STRONG_GAP * scale)
+    selectors = {"project": project, "language": language, "model": model}
+    profiles = config.get("search", {}).get("thresholds", ())
+    for rule in sorted(profiles, key=lambda item: len(selectors.keys() & item.keys())):
+        if (rule.get("project", project) == project and rule.get("model", model) == model
+                and rule.get("language", language).casefold() == language.casefold()):
+            limits.update({key: float(rule[key]) for key in limits if key in rule})
+    if not (0 <= limits["strong"] < limits["none"] <= 2 and 0 <= limits["gap"] <= 2):
+        raise ValueError("search.thresholds: 0 ≤ strong < none ≤ 2, 0 ≤ gap ≤ 2")
+    return limits
+
+
+def match_quality(dist, bg=None, *, thresholds=None) -> str:
     """strong | weak | none — насколько лучший результат похож на запрос (по дистанции).
     bg — фон (медиана дистанций соседей): без отрыва от него совпадение не «сильное»."""
     if dist is None:
         return "weak"
-    if dist <= STRONG_DIST and (bg is None or bg - dist >= STRONG_GAP):
+    limits = thresholds or {"strong": STRONG_DIST, "none": NONE_DIST, "gap": STRONG_GAP}
+    if dist <= limits["strong"] and (bg is None or bg - dist >= limits["gap"]):
         return "strong"
-    return "weak" if dist < NONE_DIST else "none"
+    return "weak" if dist < limits["none"] else "none"
 
 
 def result_quality(res) -> str:
@@ -142,19 +177,18 @@ def result_quality(res) -> str:
     return res.get("quality") or match_quality(res["best_dist"], res.get("bg_dist"))
 
 
-def _quality(order, evidence, query, vdist, bg):
-    if not order:
-        return "none"
-    top = order[0]
+def _quality(top, evidence, query, vdist, bg, limits):
     dist = vdist.get(top)
-    quality = match_quality(dist, bg)
+    quality = match_quality(dist, bg, thresholds=limits)
     if not query:
         return quality
     if not evidence:
         return "weak" if quality == "strong" else quality
     e = evidence[top]
-    if e.exact:
+    if e.origin >= 11 or (e.exact and not (query.frames or query.error)):
         return "strong"
+    if e.origin:
+        return "weak"
     if quality == "strong" and not query.supports(e, dist, bg):
         return "weak"
     if quality == "none" and (e.name or len(e.body) >= 2 or (e.body and len(query.concepts) == 1)):
@@ -179,7 +213,8 @@ def search(graph, qvec, question, **kw):
 def search_ex(graph, qvec, question, k=8, cand=60, test_penalty=0.5,
               drop_generic=True, reranker=None, hybrid=True, rrf_c=60, lex_weight=0.4,
               kind="all", dedupe=True, hide_fragments=True, collapse=True, _vcand=None, *,
-              project=None, freshness=None, config=None, endpoint=None) -> dict:
+              project=None, freshness=None, config=None, endpoint=None, exclude=(),
+              dictionary=None, language="", feedback_question=None, _pools=None) -> dict:
     """Поиск с фильтром по виду узлов, дедупом и скрытием reference-фрагментов.
 
     Фильтр kind отсёк всё → честно пустой rows (+ filtered_out — сколько кандидатов было
@@ -195,11 +230,13 @@ def search_ex(graph, qvec, question, k=8, cand=60, test_penalty=0.5,
     project — имя графа для явных оценок feedback. Для общего кэша передать также
     freshness из common.graph_freshness, config модели и endpoint=(host, port).
     Без достоверного снимка или с произвольным реранкером результат не кэшируется."""
-    votes = query_cache.confirmed(project, question) if project and hybrid else {}
+    votes = query_cache.confirmed(project, feedback_question or question) if project and hybrid else {}
+    profile = (project, language, config or {})
 
     def compute():
         return _search(graph, qvec, question, k, cand, test_penalty, drop_generic, reranker,
-                       hybrid, rrf_c, lex_weight, kind, dedupe, hide_fragments, collapse, _vcand, votes)
+                       hybrid, rrf_c, lex_weight, kind, dedupe, hide_fragments, collapse, _vcand,
+                       votes, exclude, dictionary, profile, _pools)
 
     if (not project or not config or not endpoint or not freshness or reranker is not None
             or freshness.get("state") == "unknown" or not freshness.get("change_sha")
@@ -208,12 +245,14 @@ def search_ex(graph, qvec, question, k=8, cand=60, test_penalty=0.5,
     key = (project, endpoint, config, freshness["graph"], freshness["change_sha"],
            (freshness.get("live") or {}).get("commit"), question, qvec, votes,
            k, cand, test_penalty, drop_generic, hybrid, rrf_c, lex_weight, kind, dedupe,
-           hide_fragments, collapse, _vcand, STRONG_DIST, NONE_DIST, STRONG_GAP)
+           hide_fragments, collapse, _vcand, STRONG_DIST, NONE_DIST, STRONG_GAP,
+           exclude, dictionary, language)
     return query_cache.cached("search", key, compute)
 
 
 def _search(graph, qvec, question, k, cand, test_penalty, drop_generic, reranker,
-            hybrid, rrf_c, lex_weight, kind, dedupe, hide_fragments, collapse, _vcand, votes):
+            hybrid, rrf_c, lex_weight, kind, dedupe, hide_fragments, collapse, _vcand, votes,
+            exclude, dictionary, profile, pools):
     # при фильтре/дедупе берём больше кандидатов — иначе они «съедят» top-k
     if _vcand:
         vcand = _vcand
@@ -224,11 +263,31 @@ def _search(graph, qvec, question, k, cand, test_penalty, drop_generic, reranker
     else:
         vcand = cand
     vec_rows = graph.query(_VEC_Q, params={"cand": vcand, "q": qvec}).result_set
-    query = ranking.Query(question) if hybrid else None
-    lex_rows = _lexical(graph, query, vcand) if query else []
+    vec_rows.sort(key=lambda row: (row[7], row[0]))
+    # У переформулировок меняется вектор, но не исходные имена, стек и full-text.
+    # Кэш живёт только в одном lookup для одного проекта и фильтра.
+    pools = {} if pools is None else pools
+    if hybrid and "query" not in pools:
+        pools["query"] = ranking.Query(question, dictionary)
+    query = pools.get("query")
+    if query and vcand not in pools:
+        pools[vcand] = _lexical(graph, query, vcand)
+    lex_rows = pools.get(vcand, ())
+    saturated = len(vec_rows) >= vcand or len(lex_rows) >= vcand
+    if query and query.frames and len(vec_rows) >= vcand and "frames" not in pools:
+        # Строка из стека может отсутствовать в обоих индексных топах. Не
+        # обращаемся к путям клиента на диске; берём только данные графа.
+        files = sorted({path.rsplit("/", 1)[-1] for path, _, _ in query.frames})
+        pools["frames"] = graph.query(
+            "MATCH (node:Entity) WHERE split(toLower(node.source_file), '/')[-1] IN $files "
+            "RETURN node.id, node.label, node.file_type, node.source_file, node.source_location, "
+            "node.community_label, node.text, null ORDER BY node.id LIMIT 512",
+            params={"files": files}).result_set
+    frames = pools.get("frames", ())
     empty = {"rows": [], "filtered_out": 0, "candidates": 0, "best_dist": None, "bg_dist": None,
-             "contracts": {}, "copies": {}, "quality": "none", "scores": {}, "reasons": {}}
-    if not vec_rows and not lex_rows:
+             "contracts": {}, "copies": {}, "quality": "none", "scores": {}, "reasons": {},
+             "qualities": {}, "thresholds": _thresholds(None, *profile), "more": saturated}
+    if not vec_rows and not lex_rows and not frames:
         return empty
 
     by_id, vdist = {}, {}
@@ -237,10 +296,13 @@ def _search(graph, qvec, question, k, cand, test_penalty, drop_generic, reranker
         vdist.setdefault(r[0], r[7])
     for r in lex_rows:
         by_id.setdefault(r[0], r)
+    for r in frames:
+        by_id.setdefault(r[0], r)
 
     def allowed(row):
-        return (not (drop_generic and common.is_generic(row[1]))
-                and common.kind_matches(row[3], row[2], kind))
+        return (not common.is_sensitive(row[3]) and not (drop_generic and common.is_generic(row[1]))
+                and common.kind_matches(row[3], row[2], kind)
+                and not (exclude and ranking.excluded(row, exclude)))
 
     ids = [nid for nid, row in by_id.items() if allowed(row)]
     widen = kind != "all" and not _vcand and len(vec_rows) >= vcand
@@ -272,45 +334,57 @@ def _search(graph, qvec, question, k, cand, test_penalty, drop_generic, reranker
             reasons[nid].append(f"явная оценка: {delta:+.2f}")
         if common.is_test_path(by_id[nid][3]):
             scores[nid] *= 1 - test_penalty
-    order = sorted(ids, key=scores.get, reverse=True)
+    order = sorted(ids, key=lambda nid: (-scores[nid], nid))
 
     if hide_fragments or dedupe:
-        order = _prune(graph, order, by_id, max(k * 4, BG_POOL), dedupe, hide_fragments, scores)
+        need = max(k * 4, BG_POOL) if k <= 64 else k + 128
+        order = _prune(graph, order, by_id, need, dedupe, hide_fragments, scores)
+        saturated |= len(order) >= need and len(ids) > len(order)
     # фон — по очищенному списку: дубли одной строки и фрагменты тянули бы медиану к топу
     bg = background(vdist.get(nid) for nid in order)
     contracts: dict = {}
     copies: dict = {}
     if collapse:
         order = _collapse_files(order, by_id, scores)
+        saturated |= len(order) > k * 3
         order, contracts = _collapse_contracts(graph, order[:k * 3], by_id, scores, evidence)
         order, copies = _collapse_copies(order, by_id)
 
     if len(order) < k and widen:
         # фильтр съел почти весь пул — один повторный проход с пулом вчетверо шире
         return _search(graph, qvec, question, k, cand, test_penalty, drop_generic, reranker,
-                       hybrid, rrf_c, lex_weight, kind, dedupe, hide_fragments, collapse, vcand * 4, votes)
-    if reranker is not None and order:
+                       hybrid, rrf_c, lex_weight, kind, dedupe, hide_fragments, collapse, vcand * 4,
+                       votes, exclude, dictionary, profile, pools)
+    if reranker is not None and len(order) > 1:
         pool = order[:max(k * 4, 30)]
-        docs = [ranking.body_text(r[1], r[3], r[6]) or r[1] for r in map(by_id.get, pool)]
-        cross = list(map(float, reranker.rerank(question, docs)))
-        lo, hi = min(cross), max(cross)
-        if hi > lo:
-            for nid, score in zip(pool, cross):
-                penalty = test_penalty if common.is_test_path(by_id[nid][3]) else 0.
-                scores[nid] += 2 * ((score - lo) / (hi - lo) - penalty)
-                reasons[nid].append("кросс-энкодер")
-            order = sorted(pool, key=scores.get, reverse=True)
+        _cross_rank(reranker, question, [by_id[nid] for nid in pool], scores, reasons, test_penalty)
+        order.sort(key=lambda nid: -scores[nid])
 
     shown = order[:k]
     rows = [tuple(by_id[nid][:7]) + (vdist.get(nid),) for nid in shown]
-    dists = [vdist[nid] for nid in order if nid in vdist]
+    limits = _thresholds(bg, *profile)
+    qualities = {nid: _quality(nid, evidence, query, vdist, bg, limits) for nid in shown}
     return {"rows": rows, "filtered_out": len(by_id) - len(ids), "candidates": len(by_id),
-            "best_dist": min(dists) if dists else None, "bg_dist": bg,
-            "quality": _quality(shown, evidence, query, vdist, bg),
+            "best_dist": rows[0][7] if rows else None, "bg_dist": bg,
+            "quality": qualities[shown[0]] if shown else "none", "qualities": qualities,
+            "thresholds": limits, "more": saturated or len(order) > k,
             "scores": {nid: scores[nid] for nid in shown},
             "reasons": {nid: reasons[nid] for nid in shown},
             "contracts": {nid: contracts[nid] for nid in shown if nid in contracts},
             "copies": {nid: copies[nid] for nid in shown if nid in copies}}
+
+
+def _cross_rank(reranker, question, pool, scores, reasons, test_penalty):
+    docs = [ranking.body_text(r[1], r[3], r[6]) or r[1] for r in pool]
+    cross = list(map(float, reranker.rerank(question, docs)))
+    if len(cross) != len(pool) or not all(map(math.isfinite, cross)):
+        raise ValueError("Реранкер вернул некорректные оценки")
+    lo, hi = min(cross), max(cross)
+    if hi > lo:
+        for row, score in zip(pool, cross):
+            penalty = test_penalty if common.is_test_path(row[3]) else 0.
+            scores[row[0]] += 2 * (score - lo) / (hi - lo) * (1 - penalty)
+            reasons[row[0]].append("кросс-энкодер")
 
 
 def _is_file_node(r) -> bool:
@@ -362,23 +436,24 @@ def _collapse_contracts(graph, order, by_id, scores, evidence):
         return order, {}
     sup = dupes.supertypes(graph, list(typ.values()))
 
-    def contract_of(a, b):          # b — контракт a? (a реализует/наследует b)
-        ta, tb = dupes.type_name(typ[a]), dupes.type_name(typ[b])
-        return tb in sup.get(ta, ()) or tb == "i" + ta
-
-    def same_member(a, b):
-        if (a in own) != (b in own):
-            return False
-        return a not in own or dupes.member_name(by_id[a][1]) == dupes.member_name(by_id[b][1])
-
+    # Ищем только подходящие имена, без квадратичного перебора на глубоких страницах.
+    index = {}
+    keys = {}
+    for nid, label in typ.items():
+        member = dupes.member_name(by_id[nid][1]) if nid in own else None
+        keys[nid] = key = (dupes.type_name(label), member)
+        index.setdefault(key, []).append(nid)
     drop, notes, pos = set(), {}, {nid: i for i, nid in enumerate(order)}
-    for a in typ:
-        for b in typ:
-            if a == b or a in drop or b in drop or not same_member(a, b):
-                continue
-            if evidence and evidence[b].exact and not evidence[a].exact:
-                continue  # явно запрошенный интерфейс не подменяем реализацией
-            if contract_of(a, b):
+    for a, (name, member) in keys.items():
+        if a in drop:
+            continue
+        for parent in sorted({"i" + name, *sup.get(name, ())}):
+            for b in index.get((parent, member), ()):
+                if a == b or b in drop:
+                    continue
+                if evidence and (evidence[b].origin > evidence[a].origin or
+                                 (evidence[b].exact and not evidence[a].exact)):
+                    continue  # явно запрошенный интерфейс не подменяем реализацией
                 drop.add(b)
                 notes[a] = (by_id[b][1], by_id[b][3])
                 pos[a] = min(pos[a], pos[b])

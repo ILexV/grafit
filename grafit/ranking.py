@@ -10,8 +10,9 @@ import math
 import re
 from collections import Counter
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 
-from . import nav
+from . import common, nav
 
 # Префиксы покрывают падежи/спряжения. Первое слово — ключ понятия; дополнения
 # нужны для разных соглашений об именовании в коде, не для подмены вектора запроса.
@@ -74,6 +75,109 @@ def _translations(word):
     return _RU[stem[0]].split() if stem else [word]
 
 
+# Отрицание произвольного глагола («не работает вход») не является фильтром.
+_KINDS = {
+    'tests': r'тест\w*|tests?|specs?', 'docs': r'док(?:и|ов|ументаци\w*)|docs?|documentation',
+    'mobile': r'мобильн\w*(?:\s+клиент\w*)?|mobile(?:\s+client)?',
+    'frontend': r'фронт(?:енд|энд)?\w*|front[- ]?end',
+    'backend': r'б[еэ]к(?:енд|энд)?\w*|back[- ]?end',
+    'generated': r'генер[иёе]\w*|сгенерированн\w*(?:\s+код\w*)?|generated(?:\s+code)?',
+}
+_NEGATIVE = re.compile(
+    r'(?<!\S)(?:(?:(?:но|but)\s+)?(?:не|без|кроме|исключая|not|without|except|excluding)\s+|-)'
+    r'(?P<value>' + '|'.join(_KINDS.values()) + r'|(?:path|label|text|kind):[^\s,;]+|'
+    r'"[^"\n]+"|(?<=-)[a-zа-я_][\w./*?-]*)(?=$|[\s,;.!?])', re.I)
+_MOBILE = re.compile(r'(?:^|[/_.-])(?:mobile|android|ios|flutter|react-native)(?:$|[/_.-])')
+
+
+def parse_filters(question, exclude):
+    filters = []
+
+    def add(value):
+        value = value.strip().casefold().replace('\\', '/').removeprefix('kind:')
+        for kind, pattern in _KINDS.items():
+            if re.fullmatch(pattern, value):
+                value = kind
+                break
+        if value:
+            filters.append(value)
+
+    for value in ([exclude] if isinstance(exclude, str) else exclude or ()):
+        add(value)
+
+    def strip(match):
+        add(match['value'].strip('"'))
+        return ''
+
+    clean = _NEGATIVE.sub(strip, question)
+    if clean != question:
+        clean = re.sub(r'\b(?:и|and|or|или)$', '', clean.rstrip(' ,;\n\t'), flags=re.I).strip(' ,;\n\t')
+    return clean, tuple(dict.fromkeys(filters))
+
+
+def excluded(row, filters):
+    path = (row[3] or '').casefold().replace('\\', '/')
+    label = nav._norm(row[1])
+    for item in filters:
+        field, sep, value = item.partition(':')
+        if item in _KINDS:
+            if item == 'mobile':
+                hit = _MOBILE.search(path)
+            elif item == 'generated':
+                hit = '.generated.' in path or '/generated/' in '/' + path or path.endswith('.g.cs')
+            elif item in ('frontend', 'backend'):
+                hit = common.layer_of(path) == item
+            else:
+                hit = common.kind_matches(path, row[2], item)
+        elif sep and field in ('label', 'path'):
+            target = label if field == 'label' else path
+            hit = fnmatchcase(target, value) or (field == 'path' and path.startswith(value.rstrip('/') + '/'))
+        elif sep and field == 'text':
+            hit = value in body_text(row[1], row[3], row[6]).casefold()
+        elif '*' in item or '?' in item:
+            hit = fnmatchcase(path, item) or fnmatchcase(label, item)
+        else:
+            hit = item in path or item in label
+        if hit:
+            return True
+    return False
+
+
+_PY_FRAME = re.compile(r'File "([^"\n]+)", line (\d{1,9})(?:, in ([\w.]+))?')
+_FRAME = re.compile(r'([\w./:\\@-]{1,512}\.[a-zA-Z0-9]{1,12}):(?:line\s*)?(\d{1,9})(?=[:)\s]|$)')
+_METHOD = re.compile(r'\bat\s+(?:async\s+)?([\w.$<>]+)\s*\(')
+_ERROR = re.compile(r'\b(\w*(?:Exception|Error|Failure))\b(?::\s*([^\n]{1,240}))?', re.I)
+_THROW = re.compile(r'\b(?:throw|raise|panic|reject)\b', re.I)
+
+
+def _trace(question):
+    """Кадры от места сбоя к вызывающим. Пути только сравниваются с данными графа."""
+    frames = []
+    python = list(_PY_FRAME.finditer(question))
+    for match in reversed(python[-12:]):
+        frames.append(match.groups())
+    for line in question.splitlines():
+        if len(frames) >= 12:
+            break
+        if ':' in line and (match := _FRAME.search(line)):
+            method = _METHOD.search(line)
+            frames.append((*match.groups(), method[1] if method else ''))
+    return [(p.casefold().replace('\\', '/'), int(n), (name or '').rsplit('.', 1)[-1].lower())
+            for p, n, name in frames]
+
+
+def _domain_groups(question, dictionary):
+    """Синонимы симметричны, совпадает целая фраза, не подстрока другого слова."""
+    tokens = set(re.findall(r'\w+', question.casefold()))
+    for key, values in dictionary.items():
+        forms = [key, *([values] if isinstance(values, str) else values)]
+        if not any(set(re.findall(r'\w+', form.casefold())) <= tokens for form in forms):
+            continue
+        if any(form and re.search(r'(?<!\w)' + re.escape(form) + r'(?!\w)', question, re.I)
+               for form in forms):
+            yield forms
+
+
 @dataclass
 class Evidence:
     name: set
@@ -84,6 +188,7 @@ class Evidence:
     exact: bool
     auxiliary: bool
     implementation: bool
+    origin: float = 0.
 
     @property
     def body(self):
@@ -100,20 +205,35 @@ def body_text(label, sf, text):
 
 
 class Query:
-    def __init__(self, question):
+    def __init__(self, question, dictionary=None):
+        self.frames = _trace(question)
+        error = _ERROR.search(question)
+        self.error = error[1].casefold() if error else ''
+        self.message = (error[2] or '').strip().casefold() if error else ''
+        self.groups = list(_domain_groups(question, dictionary or {}))
         raw = re.findall(r'\w+', question)
         self.identifiers = {w.lower() for w in raw if w.isascii() and len(w) >= 2
                             and (len(raw) == 1 or '_' in w or _CAMEL.search(w))}
         self.identifiers.update(w.lower() for w in re.findall(r'\b([a-zA-Z_]\w+)\(', question))
         self.alias = {}
+        self.domain = {}
+        for group in self.groups:
+            key = group[0].casefold()
+            for form in group:
+                self.domain[form.casefold()] = key
+                for word in _words(form):
+                    self.alias[word] = key
+        self.identifiers.update(name for _, _, name in self.frames if name and name.isidentifier())
         for word in dict.fromkeys(_words(question)):
             if word in _STOP:
                 continue
             terms = _translations(word)
             for term in [word, *terms]:
                 self.alias.setdefault(term, terms[0])
-        self.concepts = set(self.alias.values())
-        self.lexical = list(dict.fromkeys([*sorted(self.identifiers), *self.alias]))[:48]
+        self.domain_keys = set(self.domain.values())
+        self.concepts = set(self.alias.values()) | self.domain_keys
+        domain_words = [w for w in self.domain if w.isidentifier()]
+        self.lexical = list(dict.fromkeys([*sorted(self.identifiers), *domain_words, *self.alias]))[:48]
         self.actions = self.concepts & _ACTION
         self.wants_type = bool(self.concepts & {'type', 'class', 'interface', 'constructor'})
 
@@ -125,6 +245,34 @@ class Query:
             if term:
                 yield term
 
+    def _origin(self, row, label, body):
+        path = (row[3] or '').casefold().replace('\\', '/')
+        score = 0.
+        if self.frames and path:
+            loc = re.findall(r'\d{1,9}', str(row[4]))
+            for i, (file, line, name) in enumerate(self.frames):
+                if not (('/' + file).endswith('/' + path) or ('/' + path).endswith('/' + file)):
+                    continue
+                start = int(loc[0]) if loc else 0
+                if start and start <= line <= int(loc[-1]):
+                    strength = 14. + 1 / (1 + line - start)
+                elif name and label == name:
+                    strength = 12.
+                elif start and 0 < line - start < 80:
+                    strength = 4. + 3 / (1 + line - start)
+                else:
+                    strength = 1.
+                # В Python ближайший кадр последний; в остальных стеках — первый.
+                # Точный адрес сбоя важнее того, насколько хорошо назван вызывающий код.
+                priority = 6 / (1 + i * 3) if strength >= 12 else 0.
+                score = max(score, strength + priority + (2. if label == name else 0.))
+        if self.error:
+            text = body.casefold()
+            literal = len(self.message) >= 5 and self.message in text
+            if self.error in text or literal:
+                score += (5. if literal else 1.) + (6. if _THROW.search(text) else 0.)
+        return score
+
     def analyze(self, row):
         label = nav._norm(row[1])
         exact = label in self.identifiers
@@ -133,12 +281,20 @@ class Query:
         freq = Counter(self._matches(words))
         name = set(self._matches(_words(row[1])))
         path = set(self._matches(_words(row[3] or '')))
+        if self.domain:
+            if label in self.domain:
+                name.add(self.domain[label])
+            for word in re.findall(r'\w+', body.casefold()):
+                if word in self.domain and len(word) < 3:
+                    freq[self.domain[word]] += 1
         auxiliary = (row[2] == 'code' and not self.wants_type and not exact
                      and bool(_CTOR.match(label) or _DECL.match(body)))
         implementation = (row[2] == 'code' and not auxiliary and
                           bool(_IMPLEMENTATION.match(body) or
                                (row[1].endswith(')') and ('{' in body or '=>' in body))))
-        return Evidence(name, name | freq.keys(), path, freq, len(words), exact, auxiliary, implementation)
+        origin = self._origin(row, label, body) if self.frames or self.error else 0.
+        return Evidence(name, name | freq.keys(), path, freq, len(words), exact, auxiliary,
+                        implementation, origin)
 
     def rerank(self, evidence, scores, reasons, links):
         """RRF уже в scores. Сигналы ограничены, чтобы редкое слово не вытеснило весь топ."""
@@ -184,6 +340,11 @@ class Query:
             elif e.implementation and e.hits and self.actions:
                 score += .18
                 why.append('реализация')
+            if e.origin:
+                score += e.origin
+                why.append('стек вызовов / место ошибки')
+            if self.domain_keys and e.hits & self.domain_keys:
+                why.append('словарь проекта')
             scores[nid] = score
 
     def supports(self, e, dist, bg):

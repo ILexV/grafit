@@ -33,19 +33,25 @@ def _digest(value) -> str:
     return hashlib.blake2b(payload.encode(), digest_size=16).hexdigest()
 
 
-def fingerprint(rows: list[dict], edges: list[dict]) -> bool:
+def fingerprint(rows: list[dict], edges: list[dict], *, job=None) -> bool:
     """До добавления векторов: их ключ уже учитывает модель и весь текст эмбеддинга."""
+    if job:
+        job.begin("fingerprinting", len(rows) + len(edges))
     ids = {r["id"] for r in rows}
     valid = len(ids) == len(rows) and all(isinstance(i, str) and i for i in ids)
     outgoing = defaultdict(list)
-    for e in edges:
+    for i, e in enumerate(edges, 1):
+        if job and i % 1024 == 0:
+            job.advance(i)
         if e["s"] not in ids or e["t"] not in ids:
             valid = False
         outgoing[e["s"]].append(_digest((e["t"], e["rel"], e["w"])))
-    for r in rows:
+    for i, r in enumerate(rows, 1):
         r["digest"] = _digest(r)
         group = outgoing.get(r["id"])
         r["outgoing"] = _digest(sorted(group)) if group else ""
+        if job and (i % 1024 == 0 or i == len(rows)):
+            job.advance(len(edges) + i)
     return valid
 
 

@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 import re
 
 from . import enrich
@@ -183,3 +184,177 @@ def queries(text: str, ext: str):
             accesses = dict.fromkeys(_parse(tokens))
             if accesses:
                 yield line, tokens[0], accesses
+
+
+# Каталог — отдельный слой над DML. Не используем текст CREATE как запрос:
+# параметры процедуры, аргументы EXEC и значения DEFAULT не являются колонками.
+_IDENT = r'(?:[^\W\d]\w{0,127}|\[[^\W\d]\w{0,127}\]|"[^\W\d]\w{0,127}"|`[^\W\d]\w{0,127}`)'
+_OBJECT = rf'{_IDENT}(?:\s*\.\s*{_IDENT}){{0,2}}'
+_DDL = re.compile(
+    rf'\b(?:create(?:\s+or\s+(?:replace|alter))?|alter)\s+(?:materialized\s+)?'
+    rf'(proc(?:edure)?|function|trigger|view)\s+(?:if\s+not\s+exists\s+)?({_OBJECT})', re.I)
+_BATCH = re.compile(r'^\s*GO(?:\s+\d+)?\s*$|^\s*/\s*$|\b(?:create|alter|drop)\s+(?:table|index|schema)\b', re.I | re.M)
+_EXEC = re.compile(rf'\b(?:exec(?:ute)?(?:\s+(?:procedure|function))?|call|perform)\s+'
+                   rf'(?:@\w+\s*=\s*)?({_OBJECT})(?![\w.])', re.I)
+_FUNCTION = re.compile(rf'(?<![\w.@])({_OBJECT})\s*\(', re.I)
+_ON = re.compile(rf'\bon\s+({_OBJECT})', re.I)
+_QUERY = re.compile(r'\b(select|insert|update|delete)\b', re.I)
+_BLOCK = re.compile(r'\b(?:begin|case|end)\b', re.I)
+_PROJECTION = re.compile(rf'^\s*({_OBJECT})(?:\s+(?:as\s+)?({_IDENT}))?\s*$', re.I)
+_INSERT = re.compile(rf'\binsert\s+into\s+({_OBJECT})\s*\(([^()]*)\)\s*(select\b|values\s*\(([^()]*)\))', re.I)
+_SQL_START = re.compile(r'\s*(?:select|exec(?:ute)?|call|insert|update|delete|create|alter|perform)\b', re.I)
+
+
+def _identifier(raw):
+    return re.sub(r'[\s\[\]"`]', '', raw)
+
+
+def _masked_sql(sql, *, body=True):
+    """Сохраняем смещения. $$ — код лишь после AS в DDL функции/процедуры."""
+    pos = 0
+    while pos < len(sql):
+        token = _TOKEN.match(sql, pos)
+        word = token[0]
+        pos = token.end()
+        if word == '/*' or len(word) > 1 and word.startswith('$') and word.endswith('$'):
+            delimiter = '*/' if word == '/*' else word
+            end = sql.find(delimiter, pos)
+            if end < 0:
+                return
+            if (body and word != '/*' and re.search(r'\bas\s*$', sql[max(0, token.start()-64):token.start()], re.I)
+                    and re.search(r'\b(proc(?:edure)?|function)\b', sql[max(0, token.start()-4096):token.start()], re.I)):
+                yield ' ' * len(word)
+                yield from _masked_sql(sql[pos:end], body=False)
+                yield ' ' * len(word)
+            else:
+                yield ' ' * (end + len(delimiter) - token.start())
+            pos = end + len(delimiter)
+        elif word in ("'", '"', '`', '['):
+            return
+        elif word.startswith(('--', '#', "'")) or (word[0] in '"`[' and not re.fullmatch(_IDENT, word)):
+            yield ' ' * len(word)
+        else:
+            yield word
+
+
+def _projection(sql, view, accesses):
+    """Только прямые проекции с известным источником и позицией результата."""
+    insert = _INSERT.match(sql)
+    if insert and insert[4] is not None:
+        return
+    if not insert and not view:
+        return
+    start = insert.start(3) if insert else 0
+    selected = re.match(r'select\s+(?:distinct\s+)?(.{1,8192}?)\s+from\b', sql[start:], re.I | re.S)
+    if not selected or '(' in selected[1]:
+        return
+    parts = selected[1].split(',')
+    names = insert[2].split(',') if insert else []
+    if insert and len(names) != len(parts):
+        return
+    columns = {}
+    for rel, table, col in accesses:
+        if rel == 'reads_column':
+            columns.setdefault(col.casefold(), set()).add(f'{table}.{col}')
+    for i, part in enumerate(parts):
+        m = _PROJECTION.fullmatch(part)
+        if not m:
+            continue
+        name = _identifier(m[1]).split('.')[-1]
+        candidates = columns.get(name.casefold())
+        if candidates and len(candidates) == 1:
+            target = _identifier(insert[1]) if insert else view
+            column = _identifier(names[i] if insert else (m[2] or name))
+            if _NAME.fullmatch(column):
+                yield next(iter(candidates)), f'{target}.{column}'
+
+
+class Catalog:
+    """Сопоставление вызовов с DDL не зависит от порядка обхода файлов."""
+    def __init__(self, report):
+        self.report = report
+        self.functions = {}
+        self.calls = []
+
+    def scan(self, file, sql, first=1, *, embedded=False):
+        if embedded and not _SQL_START.match(sql):
+            return
+        code = ''.join(_masked_sql(sql))
+        breaks = [m.start() for m in re.finditer('\n', sql)]
+        def line(pos):
+            return first + bisect_right(breaks, pos)
+
+        declarations = list(_DDL.finditer(code))
+        ranges = [(0, file, '', 0)]
+        for m in declarations:
+            kind = 'procedure' if m[1].lower().startswith('proc') else m[1].lower()
+            name = _identifier(m[2])
+            self.report.add('sql', file, line(m.start()), 'defines', name, kind)
+            if kind == 'function':
+                for key in {name.casefold(), name.rsplit('.', 1)[-1].casefold()}:
+                    self.functions.setdefault(key, set()).add(name)
+            ranges.append((m.start(), name, kind, m.end()))
+        ranges.append((len(code), '', '', 0))
+        for (_, name, kind, start), (end, *_) in zip(ranges, ranges[1:]):
+            boundary = _BATCH.search(code, start, end) if kind else None
+            stop = boundary.start() if boundary else end
+            if kind:
+                # Представления и однооператорные тела заканчиваются на первом `;`.
+                # Для BEGIN…END не отдаём последующие независимые вызовы процедуре.
+                semi = code.find(';', start, stop)
+                if semi >= 0:
+                    if kind == 'view' or not re.search(r'\bbegin\b', code[start:semi], re.I):
+                        stop = semi + 1
+                    else:
+                        depth = 0
+                        for block in _BLOCK.finditer(code, start, stop):
+                            depth += -1 if block[0].lower() == 'end' else 1
+                            if not depth:
+                                stop = block.end()
+                                break
+            self._body(file, code[start:stop], start, line, name, kind)
+            if stop < end:
+                self._body(file, code[stop:end], stop, line, file, '')
+
+    def _body(self, file, body, start, line, owner, kind):
+        if kind == 'trigger' and (m := _ON.search(body)):
+            self.report.add('sql', file, line(start + m.start()), 'fires_on', owner, _identifier(m[1]))
+        if 'sql' in self.report.kinds:
+            direct = set()
+            for m in _EXEC.finditer(body):
+                if m[1].lower() not in {'immediate', 'as', 'procedure', 'function'}:
+                    direct.add(m.start(1))
+                    self.report.add('sql', file, line(start + m.start()), 'calls', owner, _identifier(m[1]))
+            for m in _FUNCTION.finditer(body):
+                if m.start(1) not in direct:
+                    self.calls.append((file, line(start + m.start()), owner, _identifier(m[1])))
+        if not kind and 'fields' not in self.report.kinds:
+            return
+        if kind == 'trigger':
+            # UPDATE/INSERT внутри заголовка AFTER UPDATE ON ... — не DML тела.
+            begin = re.search(r'\b(?:begin|as|execute)\b', body, re.I)
+            if begin:
+                start += begin.start()
+                body = body[begin.start():]
+        for statement in re.finditer(r'[^;]+', body):
+            op = _QUERY.search(statement[0])
+            if not op:
+                continue
+            query = statement[0][op.start():]
+            at = line(start + statement.start() + op.start())
+            for _, tokens in _statements(query, at, False):
+                accesses = dict.fromkeys(_parse(tokens))
+                if kind:
+                    for rel, table, column in accesses:
+                        self.report.add('sql', file, at, rel, owner,
+                                        f'{table}.{column}' if column else table, inferred=True)
+                if 'fields' in self.report.kinds:
+                    view = owner if kind == 'view' else ''
+                    for source, target in _projection(query, view, accesses):
+                        self.report.add('fields', file, at, 'projects', source, target, inferred=True)
+
+    def finish(self):
+        for file, at, owner, called in self.calls:
+            names = self.functions.get(called.casefold())
+            if names and len(names) == 1:
+                self.report.add('sql', file, at, 'calls', owner, next(iter(names)), inferred=True)

@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 import re
 
-from . import common, decls, dupes, nav, review_git, review_graph, review_scope
+from . import common, decls, dupes, nav, review_git, review_graph, review_scope, signals
 from .review_git import DIFF_FLAGS as _DIFF_FLAGS, GitError as _GitError, MAX_SOURCE as _MAX_SOURCE, git as _git
 
 
@@ -317,7 +317,7 @@ def _signatures(graph, items, root, changes, before, dependencies):
 
 
 def review_diff(graph, root: Path, base: str, *, mode: str = "worktree", head: str = "",
-                offset: int = 0, limit: int = 60, scope: str = "", spec: str = "") -> dict:
+                offset: int = 0, limit: int = 60, scope: str = "", spec: str = "", project: str = "") -> dict:
     """Страница видимых файлов. commit — первый родитель, branch — общий предок, range — две границы."""
     if not 1 <= limit <= 200 or offset < 0:
         return {"error": "limit должен быть от 1 до 200, offset — неотрицательным"}
@@ -332,7 +332,10 @@ def review_diff(graph, root: Path, base: str, *, mode: str = "worktree", head: s
         ordered = sorted(visible, key=lambda sf: (sf not in paths, common.is_test_path(sf), changes[sf] != "D", sf))
         page = ordered[offset:offset + limit]
         files = [sf for sf in page if sf in paths]
-        sources, partial = review_git.sources(root, diff, paths, files, patterns) if files else ({}, False)
+        recent = signals.recent(project, root) if project and mode == "worktree" else None
+        preferred = recent[2] if recent else ()
+        sources, partial = (review_git.sources(root, diff, paths, files, patterns, preferred=preferred)
+                            if files else ({}, False))
     except (_GitError, OSError):
         return {"error": "Сравнение Git недоступно или слишком велико"}
     except ValueError as exc:
@@ -386,7 +389,9 @@ def review_diff(graph, root: Path, base: str, *, mode: str = "worktree", head: s
     except ValueError as exc:
         return {"error": str(exc)}
     end = offset + limit
-    return {"base": diff.base, "head": diff.head, "mode": mode, "offset": offset, "limit": limit,
+    reuse = ({"reuse": signals.reuse(project, root, before, after, files, partial, recent)}
+             if recent else {})
+    return {**reuse, "base": diff.base, "head": diff.head, "mode": mode, "offset": offset, "limit": limit,
             "total": len(visible), "next_offset": end if end < len(visible) else None,
             "changed_files": page, "files": items, "code_files": len(paths), "excluded": len(changes) - len(paths),
             "dependents": deps, "tests": tests[:1000], "tests_total": len(tests), "unresolved_symbols": missing,
@@ -399,19 +404,57 @@ def review_diff(graph, root: Path, base: str, *, mode: str = "worktree", head: s
                      "индексу и статическим связям. Неизменённый файл клиента не доказывает поломку."}
 
 
+_LOCALE_DIRS = {"locale", "locales", "localization", "localizations", "translations", "i18n", "l10n", "langs"}
+_LOCALE_NAME = re.compile(r"(?:^|[._-])[a-z]{2}(?:[-_][a-z]{4})?(?:[-_][a-z]{2}|-\d{3})?$")
+_CONFIG_EXT = {".sln", ".slnx", ".csproj", ".fsproj", ".vbproj", ".gradle", ".tfvars", ".hcl"}
+_NON_CODE = {"config", "locale", "data_json"}
+
+
+def _file_type(sf):
+    path = Path(sf.lower())
+    if path.suffix == ".json":
+        if _LOCALE_DIRS.intersection(path.parts[:-1]) or _LOCALE_NAME.search(path.stem):
+            return "locale"
+        if (path.stem.startswith(("appsettings", "tsconfig", "jsconfig", "launchsettings", "package", "settings"))
+                or "config" in path.stem or {"config", "configs", "configuration"}.intersection(path.parts[:-1])):
+            return "config"
+        return "data_json"
+    if path.suffix in _CONFIG_EXT:
+        return "config"
+    if common.is_test_path(sf):
+        return "tests"
+    return "sql" if path.suffix == ".sql" else "code"
+
+
+def _coverage_counts(expected, indexed):
+    missing = expected - indexed
+    return {"expected": len(expected), "indexed": len(expected) - len(missing), "missing": len(missing),
+            "percent": round(100 * (1 - len(missing) / len(expected)), 2) if expected else None,
+            "missing_examples": sorted(missing)[:20]}
+
+
 def _file_coverage(root: Path, graph_files: set[str]) -> dict | None:
     try:
         files = _git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", ".")
     except _GitError:
         return None
     patterns = common.load_ignore_patterns(root)
-    expected = {sf for sf in _names(files) if common.is_graph_code(sf, patterns)
-                and (p := _safe_file(root, sf)) and p.is_file()}
     indexed = {sf.removeprefix(str(root) + "/").removeprefix("./") for sf in graph_files}
-    missing = expected - indexed
-    return {"expected": len(expected), "indexed": len(expected) - len(missing), "missing": len(missing),
-            "missing_examples": sorted(missing)[:20],
-            "scope": "Файлы кода Git и неотслеживаемые вне игнора; наличие узла не гарантирует полноту AST."}
+    types, extensions, code = defaultdict(set), defaultdict(set), set()
+    for sf in _names(files):
+        if not common.is_graph_code(sf, patterns) or not (p := _safe_file(root, sf)) or not p.is_file():
+            continue
+        kind = _file_type(sf)
+        types[kind].add(sf)
+        extensions[Path(sf).suffix.lower()].add(sf)
+        if kind not in _NON_CODE:
+            code.add(sf)
+    return {**_coverage_counts(code, indexed),
+            "by_type": {k: _coverage_counts(types[k], indexed) for k in sorted(types)},
+            "by_extension": {k: _coverage_counts(extensions[k], indexed) for k in sorted(extensions)},
+            "scope": "Итог: код, тесты и SQL. Конфигурация, локализация и прочие JSON показаны отдельно "
+                     "по имени и пути. Файлы Git и неотслеживаемые поддерживаемых типов вне игнора; "
+                     "наличие узла не гарантирует полноту AST."}
 
 
 def health(graph, name: str) -> dict:
@@ -429,8 +472,21 @@ def health(graph, name: str) -> dict:
                               "sum(CASE WHEN coalesce(n.source_location, '') = '' THEN 1 ELSE 0 END)", "sf")
     files = {sf for sf, _, _ in groups if _visible(sf)}
     coverage = _file_coverage(Path(meta["root"]), files) if meta.get("root") else None
+    file_types = Counter()
+    code_nodes = code_without_location = 0
+    for sf, count, no_location in groups:
+        if sf:
+            if sf not in files:
+                continue
+            kind = _file_type(sf)
+            file_types[kind] += 1
+            if kind in _NON_CODE:
+                continue
+        code_nodes += count
+        code_without_location += no_location
+    code_files = sum(count for kind, count in file_types.items() if kind not in _NON_CODE)
     warnings = []
-    if not nodes or not files:
+    if not nodes or not code_files:
         warnings.append("Нет индексированных файлов кода.")
     if meta.get("nodes", nodes) != nodes or meta.get("edges", edges) != edges:
         warnings.append("Число узлов или рёбер не совпадает с метаданными сборки.")
@@ -443,8 +499,9 @@ def health(graph, name: str) -> dict:
     return {"freshness": fresh.get("state", "unknown"), "nodes": nodes, "edges": edges,
             "duplicate_or_missing_ids": nodes - unique, "missing_embeddings": nodes - embeddings,
             "isolated": nodes - connected, "structural_edges": structural, "inferred_edges": edges - structural,
-            "relations": relations, "code_nodes": sum(n for _, n, _ in groups), "code_files": len(files),
-            "test_files": sum(common.is_test_path(sf) for sf in files),
+            "relations": relations, "code_nodes": code_nodes,
+            "code_files": code_files, "test_files": file_types["tests"], "indexed_by_type": dict(file_types),
             "code_without_file": sum(n for sf, n, _ in groups if not sf),
-            "code_without_location": sum(n for _, _, n in groups), "file_coverage": coverage,
+            "code_without_location": code_without_location,
+            "file_coverage": coverage,
             "warnings": warnings}

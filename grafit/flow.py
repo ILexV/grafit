@@ -37,9 +37,81 @@ def _owner(graph, address, cache):
                key=lambda r: (r[0], bool(r[3])), default=None)
 
 
+def _field_trace(roots, project, selector, reverse, hops, limit):
+    from . import architecture_checks
+
+    if not re.fullmatch(r'[^\W\d]\w*(?:\.[^\W\d]\w*){1,3}', selector):
+        raise ValueError('field:Тип.Поле или field:схема.таблица.колонка')
+    adjacency = defaultdict(list)
+    locations = {}
+    partial = False
+    for report in architecture_checks._scan(roots, {'fields'}):
+        partial |= report.partial
+        for row in report.rows:
+            a, b = row['source'], row['target']
+            if reverse:
+                a, b = b, a
+            for label in (a, b):
+                locations.setdefault((report.project, label.casefold()), (label, row))
+            adjacency[report.project, a.casefold()].append((b, row))
+    # Одноимённые колонки разных БД и типы разных проектов не тождественны.
+    # Переходим между проектами лишь по существующим контрактам DTO.
+    if len(roots) > 1:
+        members = defaultdict(list)
+        for name, key in locations:
+            members[name, key.split('.', 1)[0]].append(key)
+        linked = set()
+        for edge in contracts.links(roots):
+            if edge['relation'] != 'dto':
+                continue
+            left, right = edge['source'], edge['target']
+            if left['project'] == right['project']:
+                continue
+            # Зеркальные DTO могут передаваться и с запросом, и с ответом.
+            for a, b in ((left, right), (right, left)):
+                route = a['project'], b['project'], edge['contract'].casefold()
+                if route in linked:
+                    continue
+                linked.add(route)
+                for key in members[a['project'], route[2]]:
+                    if other := locations.get((b['project'], key)):
+                        adjacency[a['project'], key].append((other[0], {**b, 'relation': 'dto', 'confidence': 'inferred'}))
+
+    key = (project, selector.casefold())
+    if key not in locations:
+        return {'error': 'Поле не найдено в статических привязках', 'partial': partial}
+    label, first = locations[key]
+    start = {'id': 'field:' + label, 'label': label, 'sf': first['file'], 'line': first['line']}
+    queue = [(project, label, 0, False)]
+    seen = {key}
+    steps = []
+    truncated = False
+    for origin, parent, depth, inferred in queue:
+        if depth >= hops or truncated:
+            break
+        for child, row in adjacency[origin, parent.casefold()]:
+            key = row['project'], child.casefold()
+            if key in seen:
+                continue
+            if len(steps) >= limit:
+                truncated = True
+                break
+            seen.add(key)
+            guessed = inferred or row['confidence'] == 'inferred'
+            steps.append({'parent': {'project': origin, 'id': 'field:' + parent}, 'project': row['project'],
+                          'id': 'field:' + child, 'label': child, 'file': row['file'], 'line': row['line'],
+                          'relation': row['relation'], 'hop': depth + 1,
+                          'confidence': 'inferred' if guessed else 'direct'})
+            queue.append((row['project'], child, depth + 1, guessed))
+    return {'project': project, 'source': start, 'reverse': reverse, 'steps': steps, 'truncated': truncated,
+            'partial': partial, 'scope': 'Статические привязки полей, не доказательство переноса значения во время исполнения.'}
+
+
 def trace(graphs, roots, project, source, *, reverse=False, hops=4, limit=60):
     if not 1 <= hops <= 8 or not 1 <= limit <= 200:
         raise ValueError('hops: 1…8, limit: 1…200')
+    if source.startswith('field:'):
+        return _field_trace(roots, project, source[6:], reverse, hops, limit)
     start = nav.resolve_node(graphs[project], source)
     if not start or common.is_sensitive(start['sf']):
         return {'error': 'Символ не найден'}

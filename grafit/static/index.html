@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Grafit — рабочее пространство</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <defs>
+      <g id="i-map"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/><path d="M10 6h5a3 3 0 0 1 3 3v5M6 10v5a3 3 0 0 0 3 3h5"/></g>
+      <g id="i-search"><circle cx="10.5" cy="10.5" r="7.3"/><path d="m16 16 5 5"/></g>
+      <g id="i-flow"><circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="5" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M7.5 12H9c5 0 1-7 6-7h1.5M9 12c5 0 1 7 6 7h1.5"/></g>
+      <g id="i-dupes"><rect x="8" y="8" width="13" height="13" rx="2.5"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/></g>
+      <g id="i-review"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="M6 8v8m12 0v-6c0-3-1-4-4-4h-2m2.5-2.5L12 6l2.5 2.5"/></g>
+      <g id="i-health"><path d="M2 12h5l3-8 4 16 3-8h5"/></g>
+      <g id="i-indexing"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 4 16 4 16 0V6M4 12c0 4 16 4 16 0"/></g>
+      <g id="i-resources"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 2v3m6-3v3m-6 14v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 9h6v6H9z"/></g>
+      <g id="i-model"><path d="m12 2 10 5.5L12 13 2 7.5 12 2zm-10 10 10 5.5L22 12M2 16.5 12 22l10-5.5"/></g>
+      <g id="i-configure"><path d="M3 7h5m5 0h8M3 17h10m5 0h3"/><circle cx="10.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></g>
+      <g id="i-refresh"><path d="M21 4v6h-6M3 20v-6h6M4 9a8.5 8.5 0 0 1 16.5 1M20 15a8.5 8.5 0 0 1-16.5-1"/></g>
+      <g id="i-folder"><path d="M3 6c0-1 .8-2 2-2h5l2 3h7c1 0 2 1 2 2v9c0 1-.8 2-2 2H5c-1 0-2-1-2-2z"/></g>
+      <g id="i-fit"><path d="M3 9V4h5m8 0h5v5m0 6v5h-5m-8 0H3v-5"/></g>
+    </defs>
+  </svg>
+  <aside>
+    <a class="brand" href="#map" aria-label="Grafit — карта проектов">
+      <svg width="34" height="34" viewBox="0 0 36 36" aria-hidden="true"><path d="M6 11 18 4l12 7M6 11v14l12 7 12-7V16l-12 5" fill="none" stroke="currentColor" stroke-width="3.3" stroke-linejoin="round" stroke-linecap="round"/><circle cx="6" cy="11" r="4"/><circle cx="18" cy="21" r="4"/><circle cx="30" cy="25" r="4"/></svg>
+      Grafit
+    </a>
+    <nav aria-label="Инструменты">
+      <span>Исследование</span>
+      <a href="#map">Карта проектов</a>
+      <a href="#search">Поиск по коду</a>
+      <a href="#flow">Поток данных</a>
+      <span>Анализ</span>
+      <a href="#dupes">Дубликаты</a>
+      <a href="#review">Сравнение</a>
+      <a href="#health">Качество графа</a>
+      <span>Управление</span>
+      <a href="#indexing">Индексация</a>
+      <a href="#resources">Ресурсы</a>
+      <a href="#model">Модели</a>
+      <a href="#configure">Клиенты MCP</a>
+    </nav>
+    <div class="workspace"><small>Рабочая область</small><strong id="workspace">—</strong></div>
+  </aside>
+  <main>
+    <header>
+      <label class="project"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg>Проект<select id="project" disabled aria-label="Текущий проект"><option>Загрузка…</option></select></label>
+      <div class="row"><span id="connection" role="status">Подключение</span><button type="button" class="icon-button" id="refresh" title="Обновить данные" aria-label="Обновить данные"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button></div>
+    </header>
+    <div class="content">
+      <noscript>Для работы Grafit нужен JavaScript.</noscript>
+      <div id="status-error" role="alert" hidden></div>
+      <section id="map" hidden>
+        <h1>Карта проектов</h1>
+        <p>Выберите проект, чтобы увидеть его зависимости и потребителей.</p>
+        <div class="result" aria-live="polite"></div>
+        <div class="map-layout" hidden>
+          <div class="card atlas">
+            <div class="bar"><div id="totals" class="row"></div><div class="row zoom">
+              <button id="out" aria-label="Уменьшить">−</button><button id="fit" title="Показать всю карту" aria-label="Показать всю карту"><svg class="icon" aria-hidden="true"><use href="#i-fit"/></svg></button><button id="in" aria-label="Увеличить">+</button>
+            </div></div>
+            <svg id="network" role="group" aria-label="Направленные связи между проектами">
+              <defs>
+                <marker id="arrow-other" viewBox="0 0 10 10" markerWidth="6" markerHeight="6" refX="9" refY="5" orient="auto"><path fill="#9aaabe" d="M0 0 10 5 0 10z"/></marker>
+                <marker id="arrow-incoming" viewBox="0 0 10 10" markerWidth="6" markerHeight="6" refX="9" refY="5" orient="auto"><path fill="#089784" d="M0 0 10 5 0 10z"/></marker>
+                <marker id="arrow-outgoing" viewBox="0 0 10 10" markerWidth="6" markerHeight="6" refX="9" refY="5" orient="auto"><path fill="#6757d5" d="M0 0 10 5 0 10z"/></marker>
+              </defs>
+              <g id="links"></g><g id="nodes"></g>
+            </svg>
+            <div class="legend"><span>Исходящие</span><span>Входящие</span><span>Другие связи</span></div>
+          </div>
+          <div class="card inspector" id="inspector"></div>
+        </div>
+      </section>
+      <section id="search" hidden>
+        <h1>Поиск по коду</h1><p>Опишите задачу своими словами или укажите имя символа.</p>
+        <form class="card controls">
+          <label>Семантический запрос<input type="search" name="question" placeholder="Где проверяются права доступа?" required maxlength="2048"></label>
+          <label>Область<select name="kind"><option value="prod">Основной код</option><option value="code">Весь код</option><option value="tests">Тесты</option><option value="docs">Документация</option><option value="all">Всё</option></select></label>
+          <button class="primary">Найти</button>
+          <details class="scope" hidden><summary>Дополнительные проекты (до 7)</summary><div class="row"></div></details>
+        </form>
+        <div class="result" aria-live="polite"></div>
+      </section>
+      <section id="flow" hidden>
+        <h1>Поток данных</h1><p>Укажите символ или поле, например <code>field:OrderDto.Total</code> или <code>field:dbo.orders.total</code>.</p>
+        <form class="card controls">
+          <label>Символ или поле<input name="source" placeholder="Имя, путь:символ или @id:…" required maxlength="1024"></label>
+          <label>Направление<select name="reverse"><option value="false">Куда идут данные</option><option value="true">Откуда приходят</option></select></label>
+          <button class="primary">Построить</button>
+          <details class="scope" hidden><summary>Дополнительные проекты (до 7)</summary><div class="row"></div></details>
+        </form>
+        <div class="result" aria-live="polite"></div>
+      </section>
+      <section id="dupes" hidden>
+        <h1>Дубликаты кода</h1><p>Чем меньше допустимая дистанция, тем строже отбор похожих реализаций.</p>
+        <form class="card controls">
+          <label>Область поиска<select name="kind"><option value="prod">Основной код</option><option value="tests">Тесты</option><option value="code">Весь код</option></select></label>
+          <label>Максимальная дистанция<input name="threshold" type="number" min="0" max="1" step="0.001" value="0.06" required></label>
+          <button class="primary">Найти дубликаты</button>
+        </form>
+        <div class="result" aria-live="polite"></div>
+      </section>
+      <section id="review" hidden>
+        <h1>Сравнение коммитов</h1><p>Укажите хеши, теги или ветки Git. Анализ покажет изменения и связанные тесты.</p>
+        <form class="card controls">
+          <label>Базовая версия<input name="base" value="HEAD~1" required maxlength="256" spellcheck="false"></label>
+          <label>Новая версия<input name="head" value="HEAD" required maxlength="256" spellcheck="false"></label>
+          <button class="primary">Сравнить</button>
+        </form>
+        <div class="result" aria-live="polite"></div>
+      </section>
+      <section id="health" hidden>
+        <h1>Качество графа</h1><p>Полнота индекса, типы связей и возможные проблемы в выбранном проекте.</p>
+        <form><button class="primary">Проверить граф</button></form>
+        <div class="result" aria-live="polite"></div>
+      </section>
+      <section id="indexing" hidden>
+        <h1>Индексация</h1><p>Прогресс по всем проектам рабочей области. Пауза действует на всю очередь.</p>
+        <button class="primary" id="pause" disabled>Приостановить</button>
+        <div class="result" role="status"></div><div id="jobs" class="stack"></div>
+      </section>
+      <section id="resources" hidden>
+        <h1>Ресурсы</h1><p>Текущая нагрузка на сервер Grafit. Данные обновляются автоматически.</p>
+        <div class="result"></div>
+      </section>
+      <section id="model" hidden>
+        <h1>Модели эмбеддингов</h1><p>Выбор сохранится для следующей переиндексации. Текущий индекс останется без изменений.</p>
+        <div class="metrics" id="models"></div>
+        <form class="card controls">
+          <label>Модель для переиндексации<select name="model" disabled required><option value="">Загрузка…</option></select></label>
+          <button class="primary" disabled>Предпросмотр</button>
+        </form>
+        <div class="result" aria-live="polite"></div>
+      </section>
+      <section id="configure" hidden>
+        <h1>Клиенты MCP</h1><p>Подключите Grafit к агенту в выбранном проекте. До применения изменений файлы не записываются.</p>
+        <form class="card controls">
+          <label>Клиент<select name="client"><option value="claude">Claude Code</option><option value="omp">OMP</option><option value="opencode">OpenCode</option><option value="codex">Codex</option></select></label>
+          <label class="check"><input name="instructions" type="checkbox" checked> Обновить инструкции агента</label>
+          <button class="primary">Предпросмотр</button>
+        </form>
+        <div class="result" aria-live="polite"></div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
