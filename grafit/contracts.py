@@ -39,6 +39,7 @@ class _Site(NamedTuple):
     api_versions: tuple[str, ...] | None = None
     absolute: bool = False
     owner: str = ""
+    path_expression: str = ""
 
 
 class _Location(NamedTuple):
@@ -355,11 +356,36 @@ def _dispatch(code, strings, pairs, bases, line):
                 yield _Site("route", route, line(start + check.start()), method)
 
 
+_LOCK_ALIAS = re.compile(r"\b(?:const|let|var)\s+(\w+)(?:\s*:[^=;]{1,120})?\s*=\s*navigator\s*\.\s*(?:wakeLock|locks)\b")
+_LITERAL_TYPE = re.compile(r"\btype\s+(\w+)\s*=\s*\|?\s*\x01\s*\|\s*\x01|\benum\s+(\w+)\s*\{")
+_TYPED_ARG = re.compile(r"\b(\w+)\s*\??\s*:\s*(\w+|\x01\s*\|\s*\x01)")
+_TEMPLATE_EXPR = re.compile(r"\$\{([^{}]+)\}")
+
+
+def _dynamic_path(raw, choices):
+    # A helper can expand to multiple segments. An enum still matches a
+    # parameterized route, but cannot be compared with literal actions.
+    for match in _TEMPLATE_EXPR.finditer(raw):
+        expr = match[1].strip()
+        if match.start() == 0 and not expr.startswith("encodeURIComponent("):
+            return "prefix"
+        if expr in choices:
+            return "choice"
+    return ""
+
+
 def _calls(rel, code, strings, pairs, line):
     bases = _constants(code, strings)
     if rel.endswith(".cs") and "HttpMethods." in code:
         yield from _dispatch(code, strings, pairs, bases, line)
     imports = _imports(rel, code, strings) if "import" in code else {}
+    locks = choices = ()
+    if rel.endswith(_SCRIPT):
+        if "request" in code:
+            locks = {"locks", "wakeLock", *(m[1] for m in _LOCK_ALIAS.finditer(code))}
+        if "|" in code or "enum " in code:
+            types = {m[1] or m[2] for m in _LITERAL_TYPE.finditer(code)}
+            choices = {m[1] for m in _TYPED_ARG.finditer(code) if m[2] in types or m[2].startswith("\x01")}
     for client in _CLIENT.finditer(code):
         base = _options(code, strings, client.start(2), bases).get("baseurl")
         if base:
@@ -408,6 +434,15 @@ def _calls(rel, code, strings, pairs, line):
             yield _Site("route", path, line(attr.start()), attr[1].upper(), api_versions=versions)
     for m in _CALL.finditer(code):
         owner, fn = m["owner"] or "", m["fn"].lower()
+        if fn == "request" and locks:
+            # TS non-null assertions and optional chaining separate the receiver
+            # from the method in the generic HTTP call pattern.
+            receiver = owner
+            if not receiver and (prefix_match := re.search(r"(\w+)\s*!?\s*\??\.\s*$",
+                                                          code[max(0, m.start() - 128):m.start()])):
+                receiver = prefix_match[1]
+            if receiver in locks:
+                continue
         raw = strings.get(m.end() - 1, bases.get(m["arg"]))
         if raw is None and m["arg"] != "{":
             continue
@@ -487,7 +522,8 @@ def _calls(rel, code, strings, pairs, line):
             # Произвольный импортированный .get() может быть словарём, а не клиентом.
             role = "candidate" if client and owner and not _HTTP_OWNER.search(owner) else "call"
             yield _Site(role, path, pos, method.upper(), authority=_authority(url), client=client,
-                        absolute=absolute, owner=owner)
+                        absolute=absolute, owner=owner,
+                        path_expression=_dynamic_path(raw, choices) if "${" in raw else "")
 
 
 # Только литералы в известных позициях API брокеров. Имена транспорта — часть
@@ -640,6 +676,40 @@ def _schema(rel, m, code, strings, pairs):
     return tuple(fields) if len({f.name.casefold() for f in fields}) == len(fields) else None
 
 
+_JSX_TOKEN = re.compile(r"</?(?:[A-Za-z_$][\w.$:-]*)?(?=[\s/>])|/?>|[{}()]")
+
+
+def _jsx_brackets(code):
+    """Skip punctuation in JSX children, not JS expressions inside {...}."""
+    depth = 0
+    tags, pending = [], []
+    closing = set(re.findall(r"</([\w.$:-]*)\s*>", code))
+    for token in _JSX_TOKEN.finditer(code):
+        value = token[0]
+        if value.startswith("<"):
+            if value.startswith("</"):
+                pending.append((depth, True))
+            elif value == "<" and code[token.end():token.end()+1] != ">":
+                continue
+            elif value[1:] in closing:
+                pending.append((depth, False))
+        elif value in (">", "/>"):
+            if pending and pending[-1][0] == depth:
+                if pending.pop()[1]:
+                    if tags and tags[-1] == depth:
+                        tags.pop()
+                elif value == ">":
+                    tags.append(depth)
+        else:
+            if value == "{":
+                depth += 1
+            elif value == "}":
+                depth -= 1
+            elif tags and tags[-1] == depth and (not pending or pending[-1][0] != depth):
+                continue
+            yield token
+
+
 def _extract(rel: str, text: str) -> tuple[_Site, ...]:
     strings = {}
     code = _mask(rel, text.replace("\x01", " "), strings)
@@ -672,7 +742,8 @@ def _extract(rel: str, text: str) -> tuple[_Site, ...]:
     shared = _SHARED.search(rel)
     declared = set()
     pairs, stack = {}, []
-    for bracket in re.finditer(r"[{}()]", code):
+    brackets = _jsx_brackets(code) if rel.endswith((".tsx", ".jsx")) and "</" in code else re.finditer(r"[{}()]", code)
+    for bracket in brackets:
         if bracket[0] in "{(":
             stack.append(bracket.start())
         elif stack and code[stack[-1]] == ("{" if bracket[0] == "}" else "("):
@@ -947,6 +1018,8 @@ def _routes_for(index, site):
 
 def _candidates(indexes, site):
     if site.role == "call":
+        if site.path_expression == "prefix":
+            return "http", []
         matches = [item for index in indexes for item in _routes_for(index.routes, site)]
         # Предпочтение статического пути должно действовать и между проектами.
         if len(matches) > 1:

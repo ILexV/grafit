@@ -40,6 +40,30 @@ router.get('/api/orders/:order/items', items);
     assert not links(roots, "missing")
 
 
+def test_jsx_interval_text_is_not_syntax_but_embedded_expressions_are():
+    view = '''const row = <><td className="period">[{fmt(start)}, {fmt(end)})</td>
+        <td>{items.map(i => <span>({i}</span>)}</td>
+        <button onClick={() => fetch("/save")}>Save)</button></>;'''
+    sites = _extract("History.tsx", view)
+    assert [(s.role, s.name, s.line) for s in sites] == [('call', '/save', 3)]
+    assert any(s.role == 'invalid' for s in _extract('History.tsx', view.replace('fmt(end)', 'fmt(end')))
+
+
+def test_browser_lock_requests_are_not_http_calls():
+    sites = _extract("locks.ts", '''
+        navigator.locks.request("session.refresh", refresh);
+        navigator.wakeLock.request("screen");
+        const api: WakeLock | undefined = navigator.wakeLock;
+        api!.request("screen");
+        wakeLock?.request("screen");
+        client.request("/other");
+        request("/session");
+        axios.request({url: "/save", method: "PUT"});
+    ''')
+    assert [(s.method, s.name) for s in sites if s.role == 'call'] == [
+        ('GET', '/other'), ('GET', '/session'), ('PUT', '/save')]
+
+
 def test_regex_literals_are_not_code_and_division_keeps_real_calls():
     sites = _extract("view.tsx", r'''fetch("/before");
 const name = /filename\*=UTF-8''([^;\s]+)/i.exec(header);

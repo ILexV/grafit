@@ -7,6 +7,27 @@ import pytest
 from grafit import interfaces
 
 
+def test_dynamic_paths_are_diagnostic_not_missing_or_guessed_routes(tmp_path):
+    (tmp_path / 'client.ts').write_text('''const BASE = "/maintenance";
+type Action = "vacuum" | "compact";
+function run(action: Action) { api.post(`${BASE}/${action}`, data); }
+api.post(`${scopePath(id)}/preview`, data);
+api.delete(`${scopePath(id)}/${item}`);
+api.get(`/items/${id}`);
+api.get("/missing");
+api.post("/items/42", data);
+function save(kind: Action) { api.put(`/items/${kind}/${id}/favorite`, data); }''')
+    (tmp_path / 'server.ts').write_text('app.get("/items/:id", read); app.get("/maintenance/:id", read);'
+                                        'app.put("/items/:kind/:id/favorite", save);')
+    roots = {'app': tmp_path}
+    report = interfaces.audit(roots)
+    assert report['summary'] == {'http_unresolved_path': 3, 'http_missing_provider': 1, 'http_method_mismatch': 1}
+    rows = interfaces.audit(roots, kinds=['http_unresolved_path'])['findings']
+    assert [row['source']['line'] for row in rows] == [3, 4, 5]
+    assert all(row['reason'] == 'Путь не вычислен' for row in rows)
+    assert 'scopePath' not in str(rows)
+
+
 def test_http_method_and_missing(tmp_path):
     a, b = tmp_path / 'api', tmp_path / 'client'
     a.mkdir()

@@ -22,7 +22,7 @@ _DELIVERY = re.compile(r'install|deploy|staging|provision|setup|delivery|bootstr
 _LOCAL = {c._host(name) for name in ('localhost', '127.0.0.1', '[::1]')}
 _ANY = {c._host(name) for name in ('+', '*', '0.0.0.0')}
 _KINDS = {'http_authority_mismatch', 'http_port_mismatch', 'http_method_mismatch', 'http_missing_provider',
-          'config_missing_key', 'config_unknown_key', 'bash_script_drift', 'bash_function_drift'}
+          'http_unresolved_path', 'config_missing_key', 'config_unknown_key', 'bash_script_drift', 'bash_function_drift'}
 
 
 def _compose_ports(text, loc, ports):
@@ -97,8 +97,11 @@ def _http(indexes, ports, policies):
         calls = (item for item in index.resolved_sources() if item[0].role == 'call')
         for site, loc in sorted(calls, key=lambda item: item[1]):
             matches = c._candidates(indexes, site)[1]
-            alternatives = _http_policy.alternatives(indexes, index, site, loc, matches, verbs)
-            if matches and not alternatives:
+            unresolved = site.path_expression and not matches
+            alternatives = () if unresolved else _http_policy.alternatives(indexes, index, site, loc, matches, verbs)
+            if unresolved:
+                issue = {'kind': 'http_unresolved_path', 'reason': 'Путь не вычислен'}
+            elif matches and not alternatives:
                 issue = _authority_issue(site, matches, ports)
                 if not issue:
                     continue

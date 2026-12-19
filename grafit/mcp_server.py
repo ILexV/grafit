@@ -1182,6 +1182,7 @@ def grafit_interfaces(projects: list[str], limit: int = 50, offset: int = 0,
                       kinds: list[str] | None = None, cross_project_only: bool = False) -> dict:
     """Сверить HTTP, ключи конфигурации и скрипты. cross_project_only — только между проектами.
     kinds — виды из summary. Для следующей страницы передай next_offset как offset.
+    http_unresolved_path — динамический путь не вычислен, не доказательство отсутствия обработчика.
     Причины неполного сканирования — partial_reasons."""
     from . import interfaces
     if len(set(projects)) < 2:
