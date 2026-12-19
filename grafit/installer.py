@@ -32,6 +32,10 @@ _END = '<!-- grafit:end -->'
 _TARGETS = ('AGENTS.md', 'CLAUDE.md')
 _MANAGED = re.compile(r'(?m)^<!-- grafit:begin ([0-9a-f]{64}) -->\r?\n([\s\S]*?)\r?\n<!-- grafit:end -->(?=\r?$)')
 _VERSION = re.compile(r'\d+\.\d+\.\d+')
+# Project-maintained instructions have a release bullet, not an installer digest.
+_PROJECT_RULES = re.compile(
+    r'(?m)^## Grafit \(MCP\)(?::[^\r\n]*)?[ \t]*\r?\n(?:[ \t]*\r?\n)*'
+    r'- \*\*Grafit ([0-9]+\.[0-9]+\.[0-9]+)\.?\*\*(?=\s|$)')
 
 
 def _stack(root: Path) -> list[str]:
@@ -145,17 +149,24 @@ def _instruction_changes(root, names, stack, *, update, remove, include, changes
             previews.append(preview)
 
 
-def instruction_status(root: Path, mcp_version: str | None = None) -> dict:
-    """Compare managed templates with this installation or a reported MCP version."""
+def instruction_status(root: Path, mcp_version: str | None = None, *, client=None) -> dict:
+    """Check version compatibility without claiming ownership of project rules."""
     root = _root(root)
     version = __version__ if mcp_version is None else mcp_version
     if not _VERSION.fullmatch(version):
         raise ValueError('Нужна версия MCP в формате X.Y.Z')
-    versions, problems = {}, []
-    for target in _TARGETS:
+    versions, problems, unmanaged = {}, [], []
+    targets = _TARGETS if not client else ('CLAUDE.md' if client == 'claude' else 'AGENTS.md',)
+    for target in targets:
         name = target
         text = _clients.read(root, name)
-        if _BEGIN not in text and _END not in text:
+        if '<!-- grafit:' not in text:
+            releases = _PROJECT_RULES.findall(text.lstrip('\ufeff'))
+            if len(releases) == 1:
+                versions[name] = releases[0]
+                unmanaged.append(name)
+            elif releases:
+                problems.append(f'{name}: несколько версий инструкций Grafit')
             continue
         matched = _checked_block(text)
         if matched and matched[2] == _reference(target):
@@ -178,8 +189,13 @@ def instruction_status(root: Path, mcp_version: str | None = None) -> dict:
                     status = 'incompatible'
                 elif status == 'current':
                     status = 'outdated'
-    return dict(ok=status in ('current', 'outdated'), status=status, mcp_version=version,
-                versions=versions, problems=problems)
+    if unmanaged and status in ('current', 'outdated'):
+        status = 'unmanaged'
+    for name in unmanaged:
+        problems.append(f'{name}: неуправляемый блок Grafit {versions[name]}; проверена только версия, '
+                        'целостность и обновление — на стороне проекта.')
+    return dict(ok=status in ('current', 'outdated', 'unmanaged'), status=status, mcp_version=version,
+                versions=versions, unmanaged=unmanaged, problems=problems)
 
 
 def commit_trailer() -> str:

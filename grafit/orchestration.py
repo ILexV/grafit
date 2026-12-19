@@ -22,15 +22,20 @@ _NAME = re.compile(r'[\w@][\w .:@/+\-]{0,95}')
 _LABEL = re.compile(r'[\w.$@<>+`():,#~\[\] -]{1,160}')
 
 
-def _valid_file(sf):
-    return (isinstance(sf, str) and 0 < len(sf) <= 384 and sf.isprintable()
-            and not sf.startswith('/') and ':' not in sf and '\\' not in sf
-            and not common.is_sensitive(str(PurePosixPath(sf)))
-            and not any(contracts._PRIVATE.search(p) for p in PurePosixPath(sf).parts))
+def _valid_file(sf, *, template=False):
+    if (not isinstance(sf, str) or not 0 < len(sf) <= 384 or not sf.isprintable()
+            or sf.startswith('/') or ':' in sf or '\\' in sf):
+        return False
+    path = PurePosixPath(sf)
+    # Только имя шаблона в декларации: родительские каталоги, другие признаки
+    # секрета и все пути чтения по-прежнему проверяются без исключений.
+    if template and path.name.lower().endswith(('.example', '.template')):
+        path = path.with_name(re.sub(r'(?<![^._-])env(?=[._-])', 'sample', path.name, flags=re.I))
+    return not common.is_sensitive(str(path)) and not any(contracts._PRIVATE.search(p) for p in path.parts)
 
 
-def _path(sf, *, prefix=False):
-    if not _valid_file(sf) or (not prefix and str(PurePosixPath(sf)) == '.'):
+def _path(sf, *, prefix=False, template=False):
+    if not _valid_file(sf, template=template) or (not prefix and str(PurePosixPath(sf)) == '.'):
         raise ValueError('Нужен относительный путь внутри проекта, без секретов')
     return str(PurePosixPath(sf))
 
@@ -70,7 +75,7 @@ class _Task:
         return any(review_scope._matches(sf, mask) for mask in self.masks) and not self.denied(sf)
 
 
-def _parse(roots, tasks, architecture, limit, *, registration=False):
+def _parse(roots, tasks, architecture, limit, *, registration=False, imported=0):
     if (not isinstance(roots, dict) or not 1 <= len(roots) <= 8
             or not isinstance(tasks, list) or len(tasks) > 32
             or type(limit) is not int or not 1 <= limit <= 100):
@@ -92,7 +97,7 @@ def _parse(roots, tasks, architecture, limit, *, registration=False):
             modules[key] = identifier
     plans = {}
     count = 0
-    for row in tasks:
+    for index, row in enumerate(tasks):
         if not isinstance(row, dict):
             raise ValueError('Каждая задача должна быть объектом')
         name, agent, project = (row.get(k) for k in ('task', 'agent', 'project'))
@@ -109,7 +114,8 @@ def _parse(roots, tasks, architecture, limit, *, registration=False):
                or common.is_sensitive(c) or '://' in c for c in claims):
             raise ValueError('Нужны имена контрактов без URL и параметров запроса')
         count += len(symbols) + len(claims)
-        if count > 128 or not (files or symbols or claims or registration):
+        issues = row['unresolved'] if index < imported else []
+        if count > 128 or not (files or symbols or claims or registration or issues):
             raise ValueError('Укажи files, symbols или contracts для каждой задачи, до 128 символов и контрактов')
         for s in symbols:
             if not s.strip() or len(s) > 512 or not s.isprintable() or common.is_sensitive(s):
@@ -118,12 +124,13 @@ def _parse(roots, tasks, architecture, limit, *, registration=False):
                 _path(m[1])
         plan = plans[name] = _Task(name, agent, project, change, set(),
                                    list(dict.fromkeys(symbols)), list(dict.fromkeys(_list(row, 'depends_on', 32))),
-                                   list(dict.fromkeys(' '.join(c.split()) for c in claims)))
+                                   list(dict.fromkeys(' '.join(c.split()) for c in claims)),
+                                   unresolved=issues, partial=bool(issues))
         if files:
             allow, deny = review_scope._rules(files)
             # Маски запрета (включая !.env*) никогда не являются целью чтения.
             plan.exclude = list(dict.fromkeys(deny))
-            for sf in dict.fromkeys(_path(f) for f in allow):
+            for sf in dict.fromkeys(_path(f, template=not registration) for f in allow):
                 if any(c in sf for c in '*?['):
                     plan.masks.append(sf)
                 elif not plan.denied(sf):
@@ -135,7 +142,7 @@ def _parse(roots, tasks, architecture, limit, *, registration=False):
     for project, root in roots.items():
         wildcard = [t for t in plans.values() if t.project == project and t.masks]
         if wildcard:
-            expand(root, wildcard)
+            expand(root, wildcard, templates=not registration)
     return plans, modules
 
 
@@ -173,12 +180,11 @@ def _location(project, node):
 def _resolve(plans, graphs, *, registration=False, names=None):
     # Кэш в пределах запроса: повторный селектор не требует нового обхода.
     cache = {}
-    extra = 32
-    file_budget = 128
+    pending = []
     active = None
     for t in plans.values():
         graph = graphs.get(t.project)
-        if graph is not None and not registration and active != t.project:
+        if t.selectors and graph is not None and not registration and active != t.project:
             common.use_layers(names[t.project])
             active = t.project
         # Один явный файл ограничивает поиск одноимённых символов. Не сужаем
@@ -219,15 +225,30 @@ def _resolve(plans, graphs, *, registration=False, names=None):
                 t.scoped.add(sf)
                 if reason != 'ambiguous' and _LABEL.fullmatch(m[3]):
                     t.planned.add((sf, nav._bare(m[3]), int(m[2]) if m[2] else None))
-        if graph is None or registration:
-            continue
-        # Для файлов без явных символов ищем потребителей файла и определений,
-        # не приписывая агенту работу над каждой найденной функцией.
-        for sf in sorted(t.files - t.scoped):
+        if graph is not None and not registration:
+            files = t.files - t.scoped
+            if files:
+                pending.append((t, files))
+
+    # Делим оба бюджета между задачами с файловой областью и графом.
+    # Неиспользованная доля остаётся следующим задачам.
+    symbols_left, files_left = 32, 128
+    for i, (t, files) in enumerate(pending):
+        graph = graphs[t.project]
+        if active != t.project:
+            common.use_layers(names[t.project])
+            active = t.project
+        remaining = len(pending) - i
+        extra = symbols_left // remaining
+        file_budget = files_left // remaining
+        for sf in sorted(files):
+            if sf.lower().endswith(('.example', '.template')) and not _valid_file(sf):
+                continue
             if not extra or not file_budget:
                 t.partial = True
                 break
             file_budget -= 1
+            files_left -= 1
             rows = graph.query("MATCH (n:Entity) WHERE n.source_file = $sf AND n.file_type = 'code' "
                                "RETURN n.id, n.label, n.file_type, n.source_file, n.source_location "
                                "ORDER BY n.id LIMIT 17", params={'sf': sf}).result_set
@@ -243,6 +264,7 @@ def _resolve(plans, graphs, *, registration=False, names=None):
                         break
                     cache[key] = insights.risk(graph, key[1])
                     extra -= 1
+                    symbols_left -= 1
                 risk = cache[key]
                 if 'dependents' in risk:
                     t.risks.append(risk)
@@ -314,7 +336,7 @@ def _overlaps(plans, by_file):
         for contract in t.contracts:
             claims[t.project, 'contract', contract].append(t.name)
         for item in t.unresolved:
-            if item['reason'] == 'excluded':
+            if item['reason'] == 'excluded' or 'selector' not in item:
                 continue
             selector = item['selector']
             if selector.startswith('@id:') or not nav._FILE_SELECTOR.fullmatch(selector):
@@ -515,17 +537,20 @@ def _advice(plans, dependencies, conflicts):
 
 def analyze(roots: dict[str, Path], graphs: dict, tasks: list[dict] | None = None, *,
             architecture: dict[str, dict[str, str]] | None = None, limit: int = 30,
-            active: bool = False) -> dict:
+            active: bool = False, usage: bool = False) -> dict:
     """Снимок совместной работы. task, agent, project обязательны; files, symbols и contracts
     задают область. change: edit (по умолчанию), add, delete, rename, signature или read.
     depends_on — ID задач запроса. architecture: проект → префикс пути → ID модуля.
     limit ограничивает каждую выдачу находок, но не перечень задач, агентов и индексов.
+    usage добавляет локальную статистику вызовов по графам этих проектов.
     """
+    imported = []
     if tasks is None or active:
         if not 1 <= len(roots) <= 8 or tasks is not None and not isinstance(tasks, list):
             raise ValueError('Нужно 1–8 проектов, tasks — список задач')
-        tasks = [*workspace.active_tasks(roots), *(tasks or ())]
-    plans, modules = _parse(roots, tasks, {} if architecture is None else architecture, limit)
+        imported = workspace.active_tasks(roots)
+        tasks = [*imported, *(tasks or ())]
+    plans, modules = _parse(roots, tasks, {} if architecture is None else architecture, limit, imported=len(imported))
     names = workspace.graph_names(roots)
     # Псевдонимы workspace могут схлопнуться в одно имя БД (app-ui и app_ui).
     # Не использовать чужие символы, слои и метаданные даже при совпадении имени.
@@ -564,6 +589,9 @@ def analyze(roots: dict[str, Path], graphs: dict, tasks: list[dict] | None = Non
               'symbols': len({(plans[n].project, i) for n in names for i in plans[n].nodes}),
               'conflicts': conflict_counts[agent]}
              for agent, names in agents.items()]
+    if usage:
+        from . import mcp_server, telemetry
+        advice['usage'] = telemetry.summary(mcp_server.USAGE_LOG, names.values(), agents)
     return {**advice, 'indexes': _indexes(roots, graphs, names), 'tasks': rows, 'agents': stats, 'impact': impact,
             'shared': shared[:limit], 'conflicts': conflicts[:limit], 'dependencies': dependencies[:limit],
             'duplicates': duplicates, 'overlay': overlay.result(),

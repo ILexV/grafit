@@ -53,8 +53,16 @@ def test_listing_distinguishes_orphan_old_and_unreachable(store, tmp_path, capsy
     run("list", "--orphan", "--json")
     rows = json.loads(capsys.readouterr().out)["projects"]
     assert {r["name"] for r in rows} == {"gone", "foreign"}
+    assert {r["name"]: r["orphan_reason"] for r in rows} == {"gone": "directory_unavailable", "foreign": "unregistered"}
+    run("list", "--json")
+    visible = json.loads(capsys.readouterr().out)
+    assert {r["name"] for r in visible["projects"]} == {"old", "missing_in_db"}
+    assert visible["hidden_orphans"] == 2
+    from grafit import mcp_server
+    assert json.loads(mcp_server.grafit_list_projects(output="json"))["projects"] == {"old": str(tmp_path)}
+    assert live == {"old", "gone", "foreign"}
     assert inventory.valid_roots() == {"old": tmp_path, "missing_in_db": tmp_path / "state"}
-    run("list", "--stale", "--json")
+    run("list", "--all", "--stale", "--json")
     stale = {r["name"]: r["reasons"] for r in json.loads(capsys.readouterr().out)["projects"]}
     assert stale == {"old": ["age"], "foreign": ["no_meta"], "missing_in_db": ["no_graph"]}
 
@@ -124,6 +132,30 @@ def test_automatic_policy_requires_old_disappeared_copy_and_explicit_apply(store
     assert set(common.load_registry()) == live == set(common.load_meta())
 
 
+def test_refresh_cleanup_requires_consent_and_the_same_endpoint(store, tmp_path, monkeypatch):
+    from grafit import cli, refresh
+    live, _ = store
+    live.update({"expired", "unregistered"})
+    register("expired", tmp_path / "expired", days=31)
+    monkeypatch.setattr(refresh, "refresh_all_stale", lambda **kw: iter(()))
+    def sweep(*args):
+        monkeypatch.setattr("sys.argv", ["grafit", *args, "refresh", "--all-stale"])
+        cli.main()
+    run("auto-cleanup", "--enable")
+    sweep()
+    run("auto-cleanup", "--enable", "--apply")
+    sweep("--port", "6402")
+    monkeypatch.setattr("sys.argv", ["grafit", "refresh", "--all-stale", "--dry-run"])
+    cli.main()
+    run("auto-cleanup", "--disable", "--apply")
+    sweep()
+    assert live == {"expired", "unregistered"}
+    run("auto-cleanup", "--enable", "--apply")
+    sweep()
+    assert live == {"unregistered"}
+    assert not common.load_registry() and not common.load_meta()
+
+
 def test_multi_project_scope_omits_copies_only_in_cross_project_search(store, tmp_path):
     checkout = tmp_path / "checkout"
     checkout.mkdir()
@@ -164,7 +196,7 @@ def test_sizes_separate_shared_cache_and_graph_storage(store, tmp_path, capsys):
 
     conn.execute_command = command
     conn.scan_iter = lambda match, count: iter(["grafit:emb:model"])
-    run("list", "--sizes", "--json")
+    run("list", "--all", "--sizes", "--json")
     report = json.loads(capsys.readouterr().out)
     demo, unsupported = report["projects"]
     assert (demo["graph_mb"], demo["graph_json_bytes"], demo["manifest_bytes"]) == (23, 3, 4)

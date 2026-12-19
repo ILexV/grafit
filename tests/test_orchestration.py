@@ -59,13 +59,14 @@ def test_workspace_alias_cannot_reuse_another_roots_index(roots):
     assert 'panel.ts' not in json.dumps(other)
 
 
-def test_file_scope_includes_consumers_without_claiming_all_functions(roots):
-    class FileGraph(Graph):
-        def query(self, q, params):
-            if params.keys() == {'sf'}:
-                return SimpleNamespace(result_set=[n for n in self.nodes.values() if n[3] == params['sf']])
-            return super().query(q, params)
+class FileGraph(Graph):
+    def query(self, q, params):
+        if params.keys() == {'sf'}:
+            return SimpleNamespace(result_set=[n for n in self.nodes.values() if n[3] == params['sf']])
+        return super().query(q, params)
 
+
+def test_file_scope_includes_consumers_without_claiming_all_functions(roots):
     g = FileGraph()
     g.node('fmt', 'format()', 'src/order.py')
     g.node('use', 'show()', 'src/report.py')
@@ -80,6 +81,33 @@ def test_file_scope_includes_consumers_without_claiming_all_functions(roots):
     assert result['impact']['order']['symbols'][0]['direct'] == 1
     assert all(result['order'].index(n) < result['order'].index('report') for n in ('order', 'fmt'))
     assert {(d['from'], d['to']) for d in result['dependencies']} == {('report', 'order'), ('report', 'fmt')}
+
+
+def test_file_impact_shares_both_scan_budgets_between_tasks(roots):
+    graph = FileGraph()
+    tasks = []
+    for name in ('first', 'second', 'third'):
+        files = [f'src/{name}-{i:03}.py' for i in range(160)]
+        # У первой задачи много пустых файлов, у остальных — много символов.
+        for i, sf in enumerate(files[:1] if name == 'first' else files):
+            graph.node(f'{name}{i}', f'{name}{i}()', sf)
+        tasks.append({'task': name, 'agent': name, 'project': 'api', 'files': files})
+    result = orchestration.analyze(roots, {'api': graph}, tasks)
+    impact = result['impact']
+    assert all(item['truncated'] for item in impact.values())
+    assert all(item['symbols'] for item in impact.values())
+    assert abs(len(impact['second']['symbols']) - len(impact['third']['symbols'])) <= 1
+    assert impact['third']['symbols'][0]['file'] == 'src/third-000.py'
+
+
+def test_only_template_leaf_masks_can_contain_env(roots):
+    templates = ['_env.staging.example', '.env.example', 'scripts/_env.local.template']
+    result = orchestration.analyze(roots, {}, [
+        {'task': 'build', 'project': 'api', 'agent': 'one', 'files': templates},
+        {'task': 'deploy', 'project': 'api', 'agent': 'two', 'files': ['scripts/_env.*.template']}])
+    assert result['tasks'][0]['files'] == sorted(templates)
+    assert result['conflicts'][0]['file'] == 'scripts/_env.local.template'
+    assert not result['truncated']
 
 
 def test_prestart_http_and_existing_diagram_without_index(roots):
@@ -131,6 +159,16 @@ def test_unindexed_renamed_implementation_not_same_name_or_secret(roots):
     assert not orchestration.analyze(roots, {}, tasks)['duplicates']
 
 
+def test_one_line_helpers_are_not_reported_as_copies(roots):
+    tasks = []
+    for project, root in roots.items():
+        (root / 'src/colors.ts').write_text(
+            'function red(text: string) { return format.color(text.toUpperCase(), "red"); }\n'
+            'const green = (text: string) => format.color(text.toLowerCase(), "green");\n')
+        tasks.append({'task': project, 'project': project, 'agent': project, 'files': ['src/colors.ts']})
+    assert not orchestration.analyze(roots, {}, tasks)['duplicates']
+
+
 def test_planned_conflicts_and_bounded_response(roots):
     tasks = [{'task': name, 'agent': name, 'project': 'api', 'change': 'add',
               'files': ['./src/next.ts'], 'symbols': ['compute']} for name in ['a', 'b', 'c']]
@@ -169,6 +207,10 @@ def test_order_uses_full_unpaginated_graph_and_reports_only_actual_cycles(roots)
 
 @pytest.mark.parametrize('override', [{'files': ['../other.py']}, {'files': ['/etc/passwd']},
                                       {'symbols': ['.env:SECRET']}, {'files': ['src/private-key.ts']},
+                                      {'files': ['_env.prod']}, {'files': ['.env.example.bak']},
+                                      {'files': ['secrets/_env.example']}, {'files': ['_env.secret.template']},
+                                      {'files': ['_env.example/src.py']}, {'files': ['credentials.template']},
+                                      {'files': ['../_env.template']}, {'files': ['_env.*']},
                                       {'project': 'outside'}, {'depends_on': ['unrelated']}, {'change': 'run'}])
 def test_invalid_declarations_are_rejected_before_analysis(roots, override):
     with pytest.raises(ValueError):

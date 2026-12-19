@@ -232,13 +232,18 @@ def doctor(args):
     except _errors():
         db, live = None, set()
         report('graphs', 'error', 'FalkorDB недоступна: grafit up или grafit native start')
+    missing = {name for name, root in reg.items() if not Path(root).is_dir()}
+    foreign = live - reg.keys()
+    if missing or foreign:
+        report('orphans', 'warning', f'Недоступны каталоги: {len(missing)}, без регистрации: {len(foreign)}. '
+               'grafit list --orphan; план очистки: grafit auto-cleanup')
     for name, root in reg.items():
+        if name in missing:
+            continue
         entry = meta.get(name, {})
         try:
             _archives.check_endpoint(entry, args)
             problem = _problem(db, live, name, entry, cfg) if db else 'БД недоступна'
-            if not Path(root).is_dir():
-                problem = 'нет каталога проекта'
             if problem:
                 report('graph:' + name, 'error', problem)
             else:

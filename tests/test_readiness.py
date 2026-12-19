@@ -1,9 +1,10 @@
+import argparse
 import json
 import time
 
 import pytest
 
-from grafit import common, readiness
+from grafit import common, installer, readiness
 from grafit._mcp_probe import candidate, probe
 from grafit._role_access import record
 
@@ -22,6 +23,113 @@ def put(root, name, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(data if isinstance(data, str) else json.dumps(data))
     return path
+
+
+@pytest.fixture
+def claude(root, monkeypatch):
+    put(root, '.mcp.json', {'mcpServers': {'grafit': {'command': 'grafit', 'args': ['mcp']}}})
+    put(root, 'CLAUDE.md', '# Workspace\n\n## Grafit (MCP): межпроектные контракты\n\n'
+        '- **Grafit 0.3.0.** Сверь корень. private-project-text\n'
+        '- Для оркестратора: `grafit_orchestrate`.\n')
+    monkeypatch.setattr(installer, '__version__', '0.3.1')
+    monkeypatch.setattr(readiness, 'probe', lambda *a, **kw: dict(status='verified', graph='ready', embed='verified'))
+    monkeypatch.setattr(readiness, '_client_check', lambda *a: dict(status='verified', tools={'grafit_orchestrate'}))
+    return root
+
+
+@pytest.mark.parametrize('as_json', [False, True])
+def test_unknown_claude_role_suggests_main_chat_without_granting_it(claude, capsys, as_json):
+    parser = argparse.ArgumentParser()
+    parser.set_defaults(host='localhost', port=6399)
+    readiness.register(parser.add_subparsers())
+    args = parser.parse_args(['readiness', str(claude), '--client', 'claude', '--role', 'orchestrator']
+                             + (['--json'] if as_json else []))
+    with pytest.raises(SystemExit) as exc:
+        args.fn(args)
+    assert exc.value.code == 1
+    text = capsys.readouterr().out
+    assert 'private-project-text' not in text
+    assert 'grafit readiness --client claude --role default' in text
+    assert '.claude/agents/orchestrator.md' in text and 'CLAUDE.md' in text
+    if as_json:
+        result = json.loads(text)
+        assert not result['ok'] and result['error'] == 'role_or_client_missing'
+        assert result['available_roles'] == {'claude': ['default']} and not result['roles']
+        assert result['instructions'] == 'unmanaged'
+        assert result['instruction_details']['versions'] == {'CLAUDE.md': '0.3.0'}
+    else:
+        assert 'NOT READY' in text and 'instructions: unmanaged' in text
+
+
+def test_claude_main_and_named_profiles_do_not_share_grants(claude):
+    put(claude, '.claude/agents/coord.md', '---\nname: orchestrator\ntools: Read\n---\n')
+    selection = dict(client='claude', require=['grafit_orchestrate'])
+    main = readiness.diagnose(claude, role='default', **selection)
+    assert main['ok'] and main['roles'][0]['runtime'] == 'unverified'
+    assert not readiness.diagnose(claude, role='default', session='chat', **selection)['ok']
+    agent = readiness.diagnose(claude, role='orchestrator', **selection)
+    assert not agent['ok'] and agent['roles'][0]['tools']['grafit_orchestrate']['reason'] == 'role_allowlist'
+    put(claude, '.claude/settings.json', {'permissions': {'deny': ['mcp__grafit']}})
+    denied = readiness.diagnose(claude, role='default', **selection)
+    assert not denied['ok'] and denied['roles'][0]['access'] == 'denied'
+
+
+def test_workspace_and_agent_do_not_override_or_leak_into_the_client_probe(claude):
+    env = dict(GRAFIT_TOOLS='orchestrator', GRAFIT_WORKSPACE='private-workspace.json',
+               GRAFIT_AGENT_ID='private-agent')
+    server = {'mcpServers': {'grafit': {'command': 'grafit', 'args': ['mcp'], 'env': env}}}
+    put(claude, '.mcp.json', server)
+    invocations = {}
+    row, = readiness.role_access(claude, 'claude', 'default', invocations=invocations)
+    assert invocations == {'claude': ('grafit', 'orchestrator')}
+    assert row['tools']['grafit_orchestrate']['access'] == 'allowed'
+    assert row['tools']['grafit_confirm']['access'] == 'denied'
+    assert 'private-' not in json.dumps(row)
+    env['GRAFIT_HOME'] = '/other/registry'
+    put(claude, '.mcp.json', server)
+    result = readiness.diagnose(claude, client='claude', role='default')
+    assert not result['ok'] and result['roles'][0]['config'] == 'unsupported'
+
+
+def test_explicit_default_profile_is_not_overwritten(claude):
+    put(claude, '.claude/agents/default.md', '---\ntools: Read\n---\n')
+    result = readiness.diagnose(claude, client='claude', role='default')
+    assert not result['ok'] and result['roles'][0]['access'] == 'denied'
+
+
+def test_claude_requires_its_own_rules_and_accepts_managed_patch(claude, monkeypatch):
+    (claude / 'CLAUDE.md').rename(claude / 'AGENTS.md')
+    assert readiness.diagnose(claude, client='claude')['instructions'] == 'missing'
+    monkeypatch.setattr(installer, '__version__', '0.3.0')
+    installer.configure(claude, 'claude', apply=True, include=True)
+    monkeypatch.setattr(installer, '__version__', '0.3.1')
+    result = readiness.diagnose(claude, client='claude', role='default')
+    assert result['ok'] and result['instructions'] == 'outdated'
+
+
+def test_unmanaged_rules_do_not_hide_broken_managed_digest(claude):
+    source = (claude / 'CLAUDE.md').read_text()
+    installer.configure(claude, 'claude', apply=True, include=True)
+    put(claude, '.grafit/CLAUDE.md', source)
+    result = readiness.diagnose(claude, client='claude', role='default')
+    assert not result['ok'] and result['instructions'] == 'modified'
+    assert 'private-project-text' not in json.dumps(result)
+    put(claude, 'CLAUDE.md', source + '<!-- grafit:end -->\n')
+    result = readiness.diagnose(claude, client='claude', role='default')
+    assert not result['ok'] and result['instructions'] == 'modified'
+
+
+def test_project_rules_are_read_only_and_require_a_compatible_release(claude):
+    rules = claude / 'CLAUDE.md'
+    original = rules.read_bytes()
+    assert installer.instruction_status(claude, '0.3.0')['status'] == 'unmanaged'
+    incompatible = installer.instruction_status(claude, '0.4.0')
+    assert not incompatible['ok'] and incompatible['status'] == 'incompatible'
+    installer.update_instructions(claude, apply=True)
+    assert rules.read_bytes() == original
+    put(claude, 'CLAUDE.md', '# History\n- **Grafit 0.3.0.**\n')
+    result = readiness.diagnose(claude, client='claude', role='default')
+    assert not result['ok'] and result['instructions'] == 'missing'
 
 
 def test_claude_deny_overrides_grants_and_server_profile(root):

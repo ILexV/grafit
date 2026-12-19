@@ -10,6 +10,7 @@ from collections import OrderedDict, defaultdict
 from hashlib import blake2b
 from pathlib import Path
 import os
+import posixpath
 import re
 import stat
 from threading import Lock
@@ -33,6 +34,9 @@ class _Site(NamedTuple):
     method: str = ""
     fields: tuple[_Field, ...] | None = None
     authority: tuple[bytes, int] | None = None
+    client: tuple[str, str] | None = None
+    # None для регистрозависимых путей, () для ASP.NET без ограничения версии.
+    api_versions: tuple[str, ...] | None = None
 
 
 class _Location(NamedTuple):
@@ -51,13 +55,15 @@ _CALL = re.compile(
     rf"(?P<decorator>[@\[])?\b(?:(?P<owner>\w+)\s*\.\s*)?"
     rf"(?P<fn>(?:map|http)?(?:{_VERBS})(?:Mapping|(?:AsJson|FromJson|String|Stream|ByteArray)?Async)?|"
     r"route|axios|request|\w*fetch|api|authSnapshotRead|emit|publish|subscribe|on|once|"
-    r"SendAsync|SubscribeMessage|addEventListener)\b(?:\s*<[^;()]{1,200}>)?\s*\(\s*"
-    r"(?P<arg>[$@f]?\x01|\{)", re.I)
-_OPTION = re.compile(r"\b(method|url)\s*:\s*(\x01)", re.I)
+    r"SendAsync|SubscribeMessage|addEventListener|HttpRequestMessage|MapHealthChecks)\b"
+    r"(?:\s*<[^;()]{1,200}>)?\s*\(\s*"
+    rf"(?:HttpMethod\.(?P<verb>{_VERBS})\s*,\s*)?(?P<arg>[$@f]?\x01|\{{|\w+\b)", re.I)
+_OPTION = re.compile(r"\b(method|url|baseURL)\s*:\s*(\x01|\w+)", re.I)
 _CONCAT = re.compile(r"\s*\+\s*(\x01|encodeURIComponent\([^()]{1,120}\)|\w+(?:\.\w+)*)")
-_BASE = re.compile(r"\b(?:const|let|var|string)\s+(\w+)\s*=\s*(\x01)")
-_GROUP = re.compile(r"\b(\w+)\s*=\s*(?:\w+\.MapGroup\(|APIRouter\(\s*prefix\s*=)\s*(\x01)")
-_CONTROLLER = re.compile(r"(?:\[Route|@Controller|@RequestMapping)\(\s*(\x01)\s*\)"
+_BASE = re.compile(r"\b(?:const|let|var|string)\s+(\w+)\s*=\s*([$@]?\x01|\w+\b)")
+_END_VALUE = re.compile(r"[ \t]*(?:;|[\r\n]|$)")
+_GROUP = re.compile(r"\b(\w+)\s*=\s*(?:\w+\.MapGroup\(|APIRouter\(\s*prefix\s*=)\s*(\x01|\w+)")
+_CONTROLLER = re.compile(r"(?:\[Route|@Controller|@RequestMapping)\(\s*(\x01|\w+)\s*\)"
                          r"[^;{}]{0,400}?\bclass\s+(\w+)")
 _PARAM = re.compile(r"(?:\$?\{[^{}]+\}|:[\w]+(?:\([^)]*\))?|<(?:\w+:)?\w+>)")
 _EVENT = re.compile(r"[\w.:/-]{1,120}")
@@ -74,6 +80,13 @@ _TYPE = re.compile(r"\b[A-Z]\w*(?:Dto|DTO|Request|Response|Payload|Event|Message
                    r"|\b(?:Api|API)[A-Z]\w*\b")
 _SHARED = re.compile(r"(?:^|[./_-])(?:shared|contracts?|types|dtos?|schemas?|api)(?:$|[./_-])", re.I)
 _IMPORT = re.compile(r"\bimport\s+(?:type\s+)?\{([^{}]+)\}\s*from\s*(\x01)")
+_CLIENT = re.compile(r"\b(?:const|let|var)\s+(\w+)\s*=\s*axios\.create\(\s*(\{)")
+_CLIENT_IMPORT = re.compile(r"\bimport\s+(?:\{([^{}]+)\}|(\w+))\s*from\s*(\x01)")
+_HTTP_OWNER = re.compile(r"axios|http|client|api|request|session|fetch", re.I)
+_API_VERSION = re.compile(r"\[ApiVersion\(\s*(\x01)\s*\)\]")
+_VERSION_PART = re.compile(r"v\{\w+:apiVersion\}", re.I)
+_VERSION = re.compile(r"v(\d+(?:\.\d+)?)", re.I)
+_GUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
 def _path(raw: str, bases: dict[str, str], prefix: str = "") -> str:
@@ -91,7 +104,9 @@ def _path(raw: str, bases: dict[str, str], prefix: str = "") -> str:
     for part in (prefix + "/" + raw).split("/"):
         if not part:
             continue
-        if _PARAM.fullmatch(part):
+        if _VERSION_PART.fullmatch(part):
+            part = "v{version}"
+        elif _PARAM.fullmatch(part):
             # Не выдаём произвольное выражение ${...}; сохраняем имя параметра маршрута.
             name = part.strip("{}:<>").split(":")[-1 if part.startswith("<") else 0]
             part = "{" + (name if name.isidentifier() else "param") + "}"
@@ -101,11 +116,11 @@ def _path(raw: str, bases: dict[str, str], prefix: str = "") -> str:
     return "/" + "/".join(parts)
 
 
-def _options(code, strings, start):
+def _options(code, strings, start, bases):
     """Только верхний уровень объекта: не принять method из body или соседнего вызова."""
     result = {}
     depth = 0
-    for token in re.finditer(r"[{}]|\b(?:method|url)\b", code[start:start + 4096], re.I):
+    for token in re.finditer(r"[{}]|\b(?:method|url|baseURL)\b", code[start:start + 4096], re.I):
         if token[0] == "{":
             depth += 1
         elif token[0] == "}":
@@ -114,7 +129,7 @@ def _options(code, strings, start):
                 break
         elif depth == 1:
             option = _OPTION.match(code, start + token.start())
-            result[token[0].lower()] = strings[option.start(2)] if option else ""
+            result[token[0].lower()] = strings.get(option.start(2), bases.get(option[2], "")) if option else ""
     return result
 
 
@@ -130,9 +145,103 @@ def _authority(raw):
     return None
 
 
-def _calls(code, strings, line):
-    bases = {m[1]: value for m in _BASE.finditer(code)
-             if (value := strings[m.start(2)]).startswith(("/", "http://", "https://"))}
+def _constants(code, strings):
+    # Только статические выражения: не превращать начало динамической строки в маршрут.
+    bases = {}
+    for m in _BASE.finditer(code):
+        value = strings.get(m.end(2) - 1, bases.get(m[2]))
+        if value is None or "/" not in value or len(value) > 2048:
+            continue
+        end = m.end()
+        while addition := _CONCAT.match(code, end):
+            suffix = strings.get(addition.start(1), bases.get(addition[1]))
+            if suffix is None or len(value) + len(suffix) > 2048:
+                break
+            value += suffix
+            end = addition.end()
+        else:
+            if _END_VALUE.match(code, end):
+                bases[m[1]] = re.sub(r"^\$?\{(\w+)\}(?=/)", lambda p: bases.get(p[1], p[0]), value)
+    return bases
+
+
+def _imports(rel, code, strings):
+    imports = {}
+    for m in _CLIENT_IMPORT.finditer(code):
+        path = strings[m.start(3)]
+        if not re.fullmatch(r"\.\.?/[\w./-]+", path):
+            continue
+        module = posixpath.normpath(posixpath.join(posixpath.dirname(rel), path))
+        module = re.sub(r"\.[cm]?[jt]sx?$", "", module)
+        if m[2]:
+            imports[m[2]] = (module, "default")
+        else:
+            for spec in m[1].split(","):
+                if name := re.fullmatch(r"\s*(\w+)(?:\s+as\s+(\w+))?\s*", spec):
+                    imports[name[2] or name[1]] = (module, name[1])
+    return imports
+
+
+def _dispatch(code, strings, pairs, bases, line):
+    """Ручная маршрутизация C#: локальные проверки метода и пути внутри одного обработчика."""
+    for body in re.finditer(r"\(\s*string\s+method\s*,\s*string\s+path\s*\)\s*\{", code):
+        start = body.end()
+        stop = pairs.get(start - 1, start)
+        aliases = {}
+        required = ""
+        for check in re.finditer(r"\b(?:(?:var|bool)\s+(\w+)\s*=|if\s*\()", code[start:stop]):
+            pos = start + check.end()
+            end = code.find(";", pos, stop) if check[1] else pairs.get(pos - 1, -1)
+            if end < pos or end - pos > 1024:
+                continue
+            condition = code[pos:end].strip()
+            verb = re.search(rf"(?:string\.Equals\(\s*method\s*,|method\s*==)\s*HttpMethods\.({_VERBS})\b",
+                             condition, re.I)
+            if not verb:
+                verb = re.search(rf"\bHttpMethods\.Is({_VERBS})\(\s*method\s*\)", condition, re.I)
+            method = verb[1].upper() if verb else ""
+            if check[1]:
+                if method:
+                    aliases[check[1]] = method
+                continue
+            if condition.startswith("!") or "||" in condition:
+                if method and condition.startswith("!") and "&&" not in condition and "||" not in condition:
+                    if re.match(r"\s*\{?\s*return\s+null\s*;", code[end + 1:end + 128]):
+                        required = method
+                continue
+            method = method or aliases.get(condition.partition("&&")[0].strip(), required)
+            if not method:
+                continue
+            path = re.search(r"(?:string\.Equals\(\s*path\s*,|path\s*==)\s*(\w+)\b", condition)
+            if path and path[1] in bases:
+                route = _path(bases[path[1]], bases)
+            else:
+                # StartsWith сам по себе не задаёт число сегментов: нужен разбор Guid-хвоста.
+                tail = re.compile(r"path\.StartsWith\(\s*(\w+)\s*\+\s*(\x01)").search(code, pos, end)
+                if (not tail or tail[1] not in bases or strings[tail.start(2)] != "/"
+                        or not re.search(r"\w*Guid\(\s*path\.AsSpan\(", condition)):
+                    continue
+                route = _path(bases[tail[1]], bases)
+                if route:
+                    route += "/{id:guid}"
+            if route:
+                yield _Site("route", route, line(start + check.start()), method)
+
+
+def _calls(rel, code, strings, pairs, line):
+    bases = _constants(code, strings)
+    if rel.endswith(".cs") and "HttpMethods." in code:
+        yield from _dispatch(code, strings, pairs, bases, line)
+    imports = _imports(rel, code, strings) if "import" in code else {}
+    for client in _CLIENT.finditer(code):
+        base = _options(code, strings, client.start(2), bases).get("baseurl")
+        if base:
+            name = client[1]
+            site = _Site("client", _path(base, bases) or "/", line(client.start()), name, authority=_authority(base))
+            yield site
+            if re.search(rf"\bexport\s+default\s+{name}\b", code):
+                yield site._replace(method="default")
+            imports[name] = (posixpath.splitext(rel)[0], name)
     for binding in re.finditer(r'\b(?:app\.Run(?:Async)?|Urls\.Add|UseUrls)\s*\(\s*(\x01)', code):
         for url in strings[binding.start(1)].split(';'):
             if authority := _authority(url.strip()):
@@ -144,16 +253,35 @@ def _calls(code, strings, line):
     groups = {}
     for group in _GROUP.finditer(code):
         parent = group[0].split("=", 1)[1].partition(".")[0].strip()
-        groups[group[1]] = groups.get(parent, "").rstrip("/") + "/" + strings[group.start(2)].lstrip("/")
-    controllers = [(m.end(), strings[m.start(1)].replace("[controller]", m[2].removesuffix("Controller")))
-                   for m in _CONTROLLER.finditer(code)]
+        base = strings.get(group.start(2), bases.get(group[2]))
+        if base is not None:
+            groups[group[1]] = groups.get(parent, "").rstrip("/") + "/" + base.lstrip("/")
+    default_versions = () if rel.endswith(".cs") else None
+    controllers = []
+    for m in _CONTROLLER.finditer(code):
+        prefix = strings.get(m.start(1), bases.get(m[1], "")).replace("[controller]", m[2].removesuffix("Controller"))
+        versions, stop = default_versions, len(code)
+        if default_versions is not None:
+            body = code.find("{", m.end())
+            stop = pairs.get(body, stop)
+            start = max(code.rfind("}", 0, m.start()), code.rfind(";", 0, m.start())) + 1
+            versions = tuple(v.removesuffix(".0") for attr in _API_VERSION.finditer(code, start, m.end())
+                             if re.fullmatch(r"\d+(?:\.\d+)?", v := strings[attr.start(1)]))
+        controllers.append((m.end(), stop, prefix, versions))
+
+    def controller(pos):
+        return next(((p, v) for start, stop, p, v in reversed(controllers) if start <= pos < stop),
+                    ("", default_versions))
+
     for attr in re.finditer(rf"\[Http({_VERBS})(?:\(\s*\))?\s*\]", code, re.I):
-        prefix = next((p for start, p in reversed(controllers) if start <= attr.start()), "")
+        prefix, versions = controller(attr.start())
         if prefix and (path := _path(prefix, bases)):
-            yield _Site("route", path, line(attr.start()), attr[1].upper())
+            yield _Site("route", path, line(attr.start()), attr[1].upper(), api_versions=versions)
     for m in _CALL.finditer(code):
         owner, fn = m["owner"] or "", m["fn"].lower()
-        raw = strings.get(m.end() - 1, "")
+        raw = strings.get(m.end() - 1, bases.get(m["arg"]))
+        if raw is None and m["arg"] != "{":
+            continue
         pos = line(m.start())
         if fn in {"on", "once", "subscribe", "subscribemessage", "addeventlistener",
                   "publish", "emit", "sendasync"}:
@@ -161,28 +289,36 @@ def _calls(code, strings, line):
                 continue
             if fn == "addeventlistener" and not re.search(r"socket|ws", owner, re.I):
                 continue
-            if _EVENT.fullmatch(raw):
+            if raw and _EVENT.fullmatch(raw):
                 role = "send" if fn in {"publish", "emit", "sendasync"} else "receive"
                 yield _Site(role, raw, pos)
             continue
 
         if m["decorator"] == "[" and fn == "route":
             continue  # [Route(...)] задаёт префикс контроллера, не отдельный GET
-        route = (m["decorator"] == "@" or fn.startswith(("map", "http")) or fn == "route"
+        route = (m["decorator"] == "@" or fn.startswith("map") or (fn.startswith("http") and not m["verb"])
+                 or fn == "route"
                  or owner in groups or owner.lower() in {"app", "server", "fastify", "routes", "endpoints"}
                  or owner.lower().endswith("router"))
-        prefix = groups.get(owner, "")
+        prefix, versions = groups.get(owner, ""), default_versions
         if m["decorator"] and not owner:
-            prefix = next((p for start, p in reversed(controllers) if start <= m.start()), "")
+            prefix, versions = controller(m.start())
+        if m["decorator"] == "[" and raw and raw.startswith("/"):
+            prefix = ""
         end = m.end()
-        while not route and (addition := _CONCAT.match(code, end)):
-            raw += strings.get(addition.start(1), "{param}")
+        while raw and (addition := _CONCAT.match(code, end)):
+            raw += strings.get(addition.start(1), bases.get(addition[1], "{param}"))
             end = addition.end()
+        options = {}
         if m["arg"] == "{":
-            if fn not in {"axios", "request", "route"}:
+            if fn not in {"axios", "request", "route", "api"}:
                 continue
-            options = _options(code, strings, m.end() - 1)
+            options = _options(code, strings, m.end() - 1, bases)
             raw, method = options.get("url", ""), options.get("method", "GET")
+        elif m["verb"]:
+            method = m["verb"]
+        elif fn == "maphealthchecks":
+            method = "GET"
         elif fn == "route":
             methods = re.match(r"\s*,\s*methods\s*=\s*\[\s*(\x01)", code[m.end():m.end() + 512])
             method = strings[m.end() + methods.start(1)] if methods else "GET"
@@ -190,11 +326,12 @@ def _calls(code, strings, line):
             opts = re.match(r"\s*,\s*(\{|\x01)", code[end:end + 512])
             method = "GET"
             if opts and opts[1] == "{":
-                method = _options(code, strings, end + opts.start(1)).get("method", "GET")
+                options = _options(code, strings, end + opts.start(1), bases)
+                method = options.get("method", "GET")
             elif opts and re.fullmatch(_VERBS, raw, re.I):
                 method, raw = raw, strings[end + opts.start(1)]
         else:
-            if not route and not re.search(r"axios|http|client|api|request|session|fetch", owner, re.I):
+            if not route and not _HTTP_OWNER.search(owner) and owner not in imports:
                 continue  # Map.get, кэш, словарь и т.п.
             method = re.sub(r"^(?:http|map)|(?:mapping|(?:asjson|fromjson|string|stream|bytearray)?async)$", "", fn)
         if not re.fullmatch(_VERBS, method, re.I):
@@ -206,11 +343,24 @@ def _calls(code, strings, line):
                 raw = raw[base.end():]
         path = _path(raw, bases, prefix)
         if path:
-            authority = None
-            if not route:
-                base = re.match(r"^\$?\{(\w+)\}(?=/)", raw)
-                authority = _authority(bases.get(base[1], raw) if base else raw)
-            yield _Site("route" if route else "call", path, pos, method.upper(), authority=authority)
+            if route:
+                yield _Site("route", path, pos, method.upper(), api_versions=versions)
+                continue
+            base = re.match(r"^\$?\{(\w+)\}(?=/)", raw)
+            url = bases.get(base[1], raw) if base else raw
+            client = None
+            if not re.match(r"^(?:https?:)?//", url, re.I):
+                if owner in imports and method in {"get", "delete", "head", "options"}:
+                    if opts := re.match(r"\s*,\s*(\{)", code[end:end + 512]):
+                        options = _options(code, strings, end + opts.start(1), bases)
+                if override := options.get("baseurl"):
+                    path = _path(raw, bases, _path(override, bases))
+                    url = override
+                elif owner or fn == "api":
+                    client = imports.get(owner or fn)
+            # Произвольный импортированный .get() может быть словарём, а не клиентом.
+            role = "candidate" if client and owner and not _HTTP_OWNER.search(owner) else "call"
+            yield _Site(role, path, pos, method.upper(), authority=_authority(url), client=client)
 
 
 # Только литералы в известных позициях API брокеров. Имена транспорта — часть
@@ -378,8 +528,7 @@ def _extract(rel: str, text: str) -> tuple[_Site, ...]:
     def line(pos):
         return bisect_right(breaks, pos) + 1
 
-    sites = list(_calls(code, strings, line))
-    sites.extend(_brokers(code, strings, line))
+    sites = list(_brokers(code, strings, line))
     for role, pattern in (("send", _ENVELOPE), ("receive", _RECEIVE)):
         for m in pattern.finditer(code):
             event = strings[m.start(1)]
@@ -413,6 +562,7 @@ def _extract(rel: str, text: str) -> tuple[_Site, ...]:
             break
     if stack and rel.endswith((".cs", ".ts", ".js", ".tsx")):
         sites.append(_Site("invalid", "", line(stack[0])))
+    sites.extend(_calls(rel, code, strings, pairs, line))
     for m in _DECL.finditer(code):
         if shared or _TYPE.fullmatch(m[1]) or m[0].startswith("enum "):
             declared.add(m[1])
@@ -475,8 +625,26 @@ class _Index:
         self.sources = []
         self.targets = defaultdict(list)
         self.routes = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
+        self.clients = {}
         self.invalid = set()
-        self.partial = False
+        self.errors = set()
+
+    @property
+    def partial(self):
+        return bool(self.errors)
+
+    def resolved_sources(self):
+        # Разрешаем относительный импорт после обхода: порядок файлов и кэш отдельных
+        # модулей не должны влиять на вызовы после изменения client.ts.
+        for site, address in self.sources:
+            if site.client:
+                base = self.clients.get(site.client)
+                if base:
+                    site = site._replace(role="call", name=base.name.rstrip("/") + site.name,
+                                         authority=base.authority)
+                elif site.role == "candidate":
+                    continue
+            yield site, address
 
     def add(self, rel, sites):
         self.files[rel] = sites
@@ -484,13 +652,17 @@ class _Index:
             self.invalid.add(rel)
         for site in sites:
             address = _Location(self.project, rel, site.line)
-            if site.role in {"call", "send", "use"} or site.role in _BROKERS:
+            if site.role in {"call", "candidate", "send", "use"} or site.role in _BROKERS:
                 self.sources.append((site, address))
+            elif site.role == "client":
+                self.clients[posixpath.splitext(rel)[0], site.method] = site
             elif site.role == "route":
-                parts = site.name.split("/")
-                mask = tuple(i for i, part in enumerate(parts) if not part.startswith("{"))
+                aspnet = site.api_versions is not None
+                parts = (site.name.casefold() if aspnet else site.name).split("/")
+                version = parts.index("v{version}") if "v{version}" in parts else None
+                mask = tuple(i for i, part in enumerate(parts) if not part.startswith("{") and i != version)
                 key = tuple(parts[i] for i in mask)
-                self.routes[site.method, len(parts)][mask][key].append((site, address))
+                self.routes[site.method, len(parts)][mask, aspnet, version][key].append((site, address))
             else:
                 self.targets[site.role, site.name, site.method].append((site, address))
                 if site.role == "type" and rel.endswith(_TS):
@@ -519,7 +691,7 @@ def _index(project: str, root: Path) -> _Index:
     key = project, root
     index = _Index(project)
     if root == Path(root.anchor) or not common.source_path(root, "."):
-        index.partial = True
+        index.errors.add("invalid_root")
         return index
     with _LOCK:
         old = _PROJECTS.get(key)
@@ -541,7 +713,7 @@ def _index(project: str, root: Path) -> _Index:
                     continue
                 text = _read(root, name, parent, name, st)
                 if text is None:
-                    index.partial = True
+                    index.errors.add("unreadable_ignore_file")
                     return index
                 index.watch[root / name] = _signature(st)
                 index.patterns.extend(p for raw in text.splitlines() if (p := common.parse_ignore_line(raw)))
@@ -550,7 +722,7 @@ def _index(project: str, root: Path) -> _Index:
         finally:
             os.close(parent)
     except OSError:
-        index.partial = True
+        index.errors.add("scan_error")
     with _LOCK:
         _PROJECTS[key] = index
         if len(_PROJECTS) > 16:
@@ -564,7 +736,7 @@ def _walk(root, parent, prefix, index, visitor=None):
     with os.scandir(parent) as entries:
         for entry in entries:
             if len(index.watch) >= 50000 or len(index.sources) >= 100000:
-                index.partial = True
+                index.errors.add("scan_limit")
                 break
             name = entry.name
             rel = prefix + name
@@ -614,7 +786,7 @@ def _walk(root, parent, prefix, index, visitor=None):
                             _CACHE.popitem(last=False)
                 index.add(rel, sites)
             except OSError:
-                index.partial = True
+                index.errors.add("scan_error")
 
 
 def _routes_for(index, site):
@@ -623,10 +795,25 @@ def _routes_for(index, site):
     parts = site.name.split("/")
     matches = []
     best = -1
-    for mask, by_path in index.get((site.method, len(parts)), {}).items():
+    folded = None
+    for (mask, aspnet, version), by_path in index.get((site.method, len(parts)), {}).items():
         if len(mask) < best:
             continue
-        found = by_path.get(tuple(parts[i] for i in mask))
+        if aspnet and folded is None:
+            folded = site.name.casefold().split("/")
+        values = folded if aspnet else parts
+        found = by_path.get(tuple(values[i] for i in mask))
+        if not found:
+            continue
+        if version is not None:
+            number = _VERSION.fullmatch(values[version])
+            if not number:
+                continue
+            value = number[1].removesuffix(".0")
+            found = [item for item in found if not item[0].api_versions or value in item[0].api_versions]
+        if not aspnet and any(route.name.endswith("/{id:guid}") for route, _ in found):
+            if not parts[-1].startswith("{") and not _GUID.fullmatch(parts[-1]):
+                found = [item for item in found if not item[0].name.endswith("/{id:guid}")]
         if found:
             if len(mask) > best:  # /users/me предпочтительнее /users/:id
                 best = len(mask)
@@ -657,7 +844,7 @@ def _candidates(indexes, site):
 def _edges(indexes, query=""):
     needle = query.strip().casefold()
     pattern = _PARAM.sub("{}", needle) if "/" in needle else ""
-    for site, source in (item for index in indexes for item in index.sources):
+    for site, source in (item for index in indexes for item in index.resolved_sources()):
         relation, candidates = _candidates(indexes, site)
         for other, target in candidates:
             if relation == "http":
@@ -674,7 +861,9 @@ def _edges(indexes, query=""):
             else:
                 contract, details, score = site.name, "ссылка и объявление: имя типа", 0.7
             if needle and needle not in " ".join((relation, contract, *source[:2], *target[:2])).casefold():
-                if not (relation == "http" and pattern and pattern in _PARAM.sub("{}", contract.casefold())):
+                if not (relation == "http" and pattern and
+                        (pattern in _PARAM.sub("{}", contract.casefold())
+                         or pattern in _PARAM.sub("{}", f"{site.method} {site.name}".casefold()))):
                     continue
             if len(candidates) > 1 and relation in {"http", "dto"}:
                 details += f", кандидатов: {len(candidates)}"
@@ -686,9 +875,25 @@ def _edges(indexes, query=""):
 def links(roots: dict[str, Path], query: str = "") -> list[dict]:
     """HTTP вызов → маршрут, WS и брокеры → подписка, использование DTO → объявление.
 
+    По явному пути возвращаем также несвязанные HTTP-маршруты (kind=provider, source=None).
     roots — уже выбранные вызывающим кодом проекты реестра. Все пути в результате
     относительные, строки с единицы. Ни реестр, ни соседние проекты не сканируются.
     """
     indexes = [_index(project, root) for project, root in roots.items()]
-    return sorted(_edges(indexes, query),
-                  key=lambda r: (-r["confidence"], r["contract"], *r["source"].values(), *r["target"].values()))
+    rows = list(_edges(indexes, query))
+    needle = query.strip().casefold()
+    # Явный поиск HTTP-пути показывает и обработчики без видимых потребителей.
+    # Они не должны становиться рёбрами графа или выдуманными вызовами.
+    if "/" in needle:
+        linked = {(r["contract"], *r["target"].values()) for r in rows if r["relation"] == "http"}
+        providers = (item for index in indexes for variants in index.routes.values()
+                     for paths in variants.values() for entries in paths.values() for item in entries)
+        for site, loc in providers:
+            contract = f"{site.method} {site.name}"
+            if needle in contract.casefold() and (contract, *loc) not in linked:
+                rows.append(dict(relation="http", kind="provider", contract=contract, source=None,
+                                 target=loc._asdict(), confidence=0.8,
+                                 details="Маршрут; вызов в выбранных проектах не найден"))
+    rows.sort(key=lambda r: (-r["confidence"], r["contract"],
+                             *(r["source"] or {}).values(), *r["target"].values()))
+    return rows

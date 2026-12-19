@@ -66,6 +66,111 @@ group.MapPost("/ping", Ping);
         (3, "GET /api/invoices/{id}"), (4, "POST /v2/ping"), (5, "GET /users/{user_id}")}
 
 
+def test_axios_instance_is_scoped_to_module_and_resolves_versioned_routes(tmp_path):
+    _put(tmp_path, "api/client.ts", """const BASE = "/api/";
+export const api = axios.create({ headers: { baseURL: "/wrong" }, baseURL: BASE });
+""")
+    _put(tmp_path, "api/access.ts", """import { api as employee } from "./client";
+employee.get<Blob>(`/v1/access-hub/events/${encodeURIComponent(id)}/picture`);
+employee.get("/v2/access-hub/status");
+employee.get("/v1/access-hub/status");
+employee.get("/other/access-hub/status");
+employee.get("/v1/users");
+employee.request({ method: "POST", url: "/v1/access-hub" });
+""")
+    _put(tmp_path, "other/client.ts", 'export const api = axios.create({ baseURL: "/internal" });')
+    _put(tmp_path, "other/client-use.ts", """import { api } from "./client";
+api.get("/v1/access-hub/status");
+api.get("https://outside.example/api/v1/access-hub/status?key=hidden");
+fetch("/v1/access-hub/status");
+api.get("/v1/access-hub/status", {baseURL: "/api"});
+""")
+    _put(tmp_path, "AccessController.cs", """[ApiVersion("1.0")]
+[Route("api/v{version:apiVersion}/access-hub")]
+public class AccessController {
+  [HttpGet("events/{id:guid}/picture")] public void Picture() {}
+  [HttpGet("status")] public void Status() {}
+  [HttpPost] public void Save() {}
+}
+[ApiVersion("2.0")]
+[Route("api/v{version:apiVersion}/different")]
+public class NextController { [HttpGet("status")] public void Status() {} }
+""")
+    _put(tmp_path, "UsersController.cs", """[Route("api/v{version:apiVersion}/[controller]")]
+public class UsersController { [HttpGet] public void List() {} }
+""")
+    roots = {"app": tmp_path}
+    rows = links(roots, "/api/v1")
+    assert {(r["source"]["file"], r["source"]["line"], r["target"]["line"]) for r in rows} == {
+        ("api/access.ts", 2, 4), ("api/access.ts", 4, 5), ("api/access.ts", 6, 2),
+        ("api/access.ts", 7, 6), ("other/client-use.ts", 3, 5), ("other/client-use.ts", 5, 5)}
+    assert "hidden" not in str(rows)
+    _put(tmp_path, "api/client.ts", 'export const api = axios.create({ baseURL: "/new" });')
+    assert [(r["source"]["file"], r["source"]["line"]) for r in links(roots, "/api/v1")] == [
+        ("other/client-use.ts", 3), ("other/client-use.ts", 5)]
+
+
+def test_constant_dispatcher_exposes_only_checked_routes_and_real_clients(tmp_path):
+    _put(tmp_path, "provider/Handler.cs", """class Handler {
+  public const string RoutePrefix = "/api/v1/integration/idm/employees";
+  public const string SearchPath = RoutePrefix + "/search";
+  public const string SnapshotPath = RoutePrefix + "/snapshot";
+  public const string ChangesPath = RoutePrefix + "/changes";
+  public const string Unused = RoutePrefix + "/never";
+  public static (Endpoint, Guid?)? Match(string method, string path) {
+    var isPost = string.Equals(method, HttpMethods.Post, StringComparison.Ordinal);
+    if (isPost && string.Equals(path, SearchPath, StringComparison.Ordinal)) { return (Search, null); }
+    if (isPost && string.Equals(path, SnapshotPath, StringComparison.Ordinal)) { return (Snapshot, null); }
+    if (!string.Equals(method, HttpMethods.Get, StringComparison.Ordinal)) { return null; }
+    if (string.Equals(path, ChangesPath, StringComparison.Ordinal)) { return (Changes, null); }
+    if (path.Length == RoutePrefix.Length + 1 + 36
+        && path.StartsWith(RoutePrefix + "/", StringComparison.Ordinal)
+        && IsLowercaseGuid(path.AsSpan(RoutePrefix.Length + 1))) { return (Card, id); }
+    return null;
+  }
+}""")
+    roots = {"hr": tmp_path / "provider"}
+    assert not links(roots)
+    query = "integration/idm/employees"
+    rows = links(roots, query)
+    prefix = "/api/v1/" + query
+    assert {(row["contract"], row["target"]["line"]) for row in rows} == {
+        ("POST " + prefix + "/search", 9), ("POST " + prefix + "/snapshot", 10),
+        ("GET " + prefix + "/changes", 12), ("GET " + prefix + "/{id:guid}", 13)}
+    assert all(row["kind"] == "provider" and row["source"] is None for row in rows)
+    _put(tmp_path, "consumer/Client.cs", """const string Prefix = "/api/v1/integration/idm/employees";
+const string Search = Prefix + "/search";
+client.PostAsJsonAsync(Search, filter);
+client.GetAsync(Search);
+client.PostAsync(Prefix + "/snapshot", data);
+new HttpRequestMessage(HttpMethod.Get, Prefix + "/changes?since=hidden");
+client.GetFromJsonAsync<Card>($"{Prefix}/{employeeId:D}");
+""")
+    roots["idm"] = tmp_path / "consumer"
+    rows = links(roots, query)
+    assert {(row["source"]["line"], row["target"]["line"]) for row in rows} == {
+        (3, 9), (5, 10), (6, 12), (7, 13)}
+    assert "hidden" not in str(rows)
+
+
+def test_constant_mapgroup_and_aspnet_absolute_action(tmp_path):
+    _put(tmp_path, "Program.cs", """const string Root = "/api";
+const string Status = "/status";
+var group = app.MapGroup(Root);
+group.MapGet(Status, StatusHandler);
+app.MapHealthChecks("/health");
+[Route("api/ignored")]
+class RecordsController { [HttpPost("/api/v{version:apiVersion}/records")] public void Post() {} }
+""")
+    _put(tmp_path, "client.ts", """fetch("/api/status");
+fetch("/health");
+fetch("/api/v2/records", {method: "POST"});
+fetch("/api/vbogus/records", {method: "POST"});
+""")
+    assert {(r["source"]["line"], r["target"]["line"]) for r in links({"app": tmp_path})} == {
+        (1, 4), (2, 5), (3, 7)}
+
+
 def test_ws_fanout_and_envelopes_are_directional_and_case_sensitive(tmp_path):
     ui, api = tmp_path / "ui", tmp_path / "api"
     _put(api, "push.ts", """io.emit('order:created', item);

@@ -94,13 +94,20 @@ grafit list                          # графы проектов в инста
 - `grafit compare-projects api=../api web=../web` ищет копии между рабочими деревьями.
   `grafit interfaces api=../api web=../web` сверяет маршруты, явные привязки портов,
   ключи конфигурации и копии скриптов. Это статические подсказки, не проверка развёртывания.
+  В `grafit_interfaces` передайте `cross_project_only=true`, чтобы исключить локальные вызовы,
+  `kinds` — список видов из `summary`, `offset` — значение `next_offset`. Для неполного
+  отчёта смотрите `partial_reasons`. В `grafit_contracts` запрос по маршруту может вернуть
+  `kind=provider`: обработчик найден, вызов клиента не подтверждён.
 - Поддержаны Bash, PowerShell, AWK, jq, SQL, разделы Markdown, YAML, Dockerfile,
-  Nginx и systemd. Для слоя инструкций и автоматизации задайте `GRAFIT_AUTOMATION=1`
-  при индексации и обновлениях, в поиске — `kind=automation`. История `.opencode/tasks`
+  Nginx и systemd. Поиск `kind=automation` включает shell, PowerShell, AWK, jq, Dockerfile,
+  systemd и код в scripts, deploy, ci, hooks и automation. Для инструкций агентов, скрытых
+  хуков и CI задайте `GRAFIT_AUTOMATION=1` при индексации и обновлениях. История `.opencode/tasks`
   и `.scratch` в слой не входят. `grafit task-index ID --query слово` работает отдельно
   по `.scratch/ID`; `grafit doc-check` ищет противоречия между комментариями и кодом.
 - `grafit active --workspace projects.json --offline` читает задачи и маски `scope.txt`
-  с исключениями. Без `--offline` добавляет графы по совпадению корня, явное поле `graph`
+  с исключениями. Шаблоны `_env.example` разрешены, ошибки импорта отдельных масок
+  попадают в `unresolved`, не отменяя остальные задачи. Без `--offline` команда добавляет
+  графы по совпадению корня, явное поле `graph`
   разрешает неоднозначность. Пути относительно JSON. Для другой схемы используйте
   `--adapter map.json` или `GRAFIT_ADAPTER`: например,
   `{"projects":"services","id":"key","path":"directory","active":"pipeline/active.json","items":"jobs","files":"scope.files"}`.
@@ -110,6 +117,11 @@ grafit list                          # графы проектов в инста
   изменения кода и документации, показывают временные копии. Для межпроектного поиска
   их нужно включить явно (`include_temporary=true`). `grafit drop NAME` и
   `grafit auto-cleanup --days 30` показывают план; удаление — только с `--apply`.
+  Недоступные каталоги и графы без регистрации скрыты по умолчанию: `list --all` покажет
+  всё, `list --orphan` — причины. `grafit auto-cleanup --enable --days 30 --apply` сохраняет
+  для выбранной БД автоматическую очистку после `refresh --all-stale`. Удаляются только
+  исчезнувшие временные копии с достаточно старой сборкой, не чужие графы. `--dry-run`
+  у refresh не удаляет ничего. Отключить: `grafit auto-cleanup --disable --apply`.
 - `grafit instructions . --check --json` сверяет версии, `--include` выносит управляемые
   правила в `.grafit/`. При активных задачах изменения откладываются. Проверить очередь:
   `grafit instructions --pending --all`; применить вручную — добавить `--apply`.
@@ -117,6 +129,9 @@ grafit list                          # графы проектов в инста
   `--trailer` выдаёт строки для ручного коммита. Сам Grafit не коммитит.
 - `grafit readiness --client claude --role implementer --json` различает настройки,
   доступность сервера и подтверждение из сессии (`--session` и `--evidence`).
+  Для основного чата Claude используйте `--role default`. `GRAFIT_TOOLS=orchestrator`
+  выбирает инструменты MCP, а не роль Claude. Роли субагентов задаются в `.claude/agents/`.
+  Статус `unmanaged` означает, что Grafit распознал правила, но не управляет их обновлением.
   `grafit readiness --smoke --json` запускает изолированный FalkorDB, индексацию и MCP
   по stdio. Нужны extra `native` и локальный кэш модели (`GRAFIT_SMOKE_CACHE`,
   `GRAFIT_SMOKE_MODEL`); без них обновление с проверкой не переключает версию.
@@ -352,7 +367,8 @@ GRAFIT_WORKSPACE=/path/to/projects.json GRAFIT_TOOLS=orchestrator grafit mcp
 
 `shared` и `conflicts` показывают пересечения и риск конфликтов, `dependencies` —
 зависимости задач, `impact` — карту влияния до запуска, `duplicates` — похожие реализации,
-`indexes` — состояние графов, `agents` и `usage` — статистику (идентификатор `agent` должен
+`indexes` — состояние графов, `agents` — сведения об исполнителях. Статистика вызовов
+`usage` добавляется только с `usage=true` или `--usage` (идентификатор `agent` должен
 совпасть с `GRAFIT_AGENT_ID`). `architecture` сопоставляет самый длинный префикс пути
 с ID модуля существующей схемы. `overlay.nodes` и `overlay.edges` — данные для её подсветки,
 `overlay.mermaid` — отдельная схема. Проверяйте `truncated` перед выводом об отсутствии рисков.

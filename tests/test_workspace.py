@@ -42,7 +42,9 @@ def test_offline_clients_agree_on_conflict_and_existing_diagram(manifest, monkey
     monkeypatch.setenv('GRAFIT_WORKSPACE', str(manifest))
     answer = asyncio.run(mcp_server.mcp.call_tool('grafit_orchestrate', {**payload, 'offline': True}))
     content = answer[0] if isinstance(answer, tuple) else answer
-    assert json.loads(content[0].text)['conflicts'] == result['conflicts']
+    answer = json.loads(content[0].text)
+    assert answer['conflicts'] == result['conflicts']
+    assert 'usage' not in result and 'usage' not in answer
     with pytest.raises(ValueError):
         mcp_server.grafit_contracts(projects=['app-ui', 'elsewhere'])
 

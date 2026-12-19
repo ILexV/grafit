@@ -83,6 +83,9 @@ def _refresh(args):
         for line in refresh.refresh_all_stale(min_commits=args.min_commits, dry_run=args.dry_run,
                                               skip_graphify=args.skip_graphify, index_kw=kw):
             print(line, flush=True)
+        from . import cleanup
+        for line in cleanup.scheduled(args.host, args.port, dry_run=args.dry_run):
+            print(line, flush=True)
     else:
         root = Path(args.path) if args.path else None
         try:
@@ -139,7 +142,8 @@ def _claude_hook(args):
 
 def _status(args):
     if args.all:
-        names = sorted(common.load_meta().keys()) or sorted(common.list_graphs(args.host, args.port))
+        from .inventory import valid_roots
+        names = sorted(valid_roots())
         if not names:
             print("нет графов с метаданными — перезалей: grafit load"); return
         for i, name in enumerate(names):
@@ -174,6 +178,8 @@ def _query(args):
                            language=args.language, exclude=args.exclude, rerank=args.rerank, threads=args.threads)
     rows = res["rows"][args.offset:args.offset + args.k]
     fresh = common.freshness_line(name, live_root=live, f=freshness)
+    if args.kind == "automation" and not args.offset and (not rows or search.result_quality(res) == "none"):
+        print(common.AUTOMATION_HINT.replace("kind=", "--kind "))
     if not res["candidates"]:
         print(f"{fresh}\nграф '{name}': пуст (залит ли проект? `grafit load`)"); return
     if args.offset and not rows:
@@ -320,6 +326,8 @@ def _analyze(args):
             os.environ["GRAFIT_WORKSPACE"] = args.workspace
         if getattr(args, "offline", False):
             params["offline"] = True
+        if getattr(args, "usage", False):
+            params["usage"] = True
         result = server._validated(server._TOOLS[name])(**params)
     except ValueError as exc:
         sys.exit(str(exc))
@@ -417,7 +425,7 @@ def main():
     p.add_argument("-k", type=int, default=8); p.add_argument("--neighbors", type=int, default=6)
     p.add_argument("--kind", choices=["all", "code", "tests", "docs", "prod", "frontend", "backend", "automation"],
                    default="all",
-                   help="фильтр узлов: code|tests|docs|prod|frontend|backend "
+                   help="automation: скрипты, CI, Dockerfile, systemd, инструкции и хуки; "
                         "(prod=код без тестов/миграций/генерёнки; frontend/backend=код по слою)")
     p.add_argument("--snippet", action="store_true", help="показать реальные строки исходника у узлов")
     p.add_argument("--cand", type=int, default=60)
@@ -505,6 +513,7 @@ def main():
     p.add_argument("--json", default="-", help="JSON-манифест или - для stdin (по умолчанию)")
     p.add_argument("--workspace", help="доверенный projects.json с id и path для каждого проекта")
     p.add_argument("--offline", action="store_true", help="не подключаться к FalkorDB")
+    p.add_argument("--usage", action="store_true", help="включить статистику инструментов")
     p.set_defaults(fn=_analyze, tool="orchestrate")
 
     p = sub.add_parser("mcp", help="запустить MCP-сервер (stdio)"); p.set_defaults(fn=_mcp)

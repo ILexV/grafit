@@ -38,7 +38,15 @@ def _body(text):
         text = text.partition('\n')[2]
     else:
         return None
+    # Граница объявления приблизительна: после однострочного помощника
+    # в тот же фрагмент может попасть код вне функции.
+    first = text.partition('\n')[0].strip()
+    if first and start and (first.count('}') > first.count('{')
+                            or start[0] == '=>' and first.endswith(';')):
+        return None
     text = text[:2048].strip()
+    if '\n' not in text.rstrip(' \t\r\n};'):
+        return None
     # Базовый токенизатор шинглов игнорирует числа; различаем числовые константы.
     literal = dupes.shingles(re.sub(r'\b(\d+)', r'number\1', text))
     if len(literal) < 5:

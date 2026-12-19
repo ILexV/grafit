@@ -9,11 +9,42 @@ import os
 import re
 import stat
 
-from . import common, nav, orchestration as orch, review_graph
+from . import common, nav, orchestration as orch, review_graph, review_scope
 from ._task_copies import _source
 
 
-def expand(root, tasks):
+def import_scope(project, task, lines):
+    """Изолируем ошибки отдельных строк только у импортированных задач, не у запросов на запись."""
+    rules, unresolved = [], []
+    for number, raw in enumerate(lines, 1):
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        location = f'{project}, задача {task}, строка {number}'
+        if len(rules) + len(unresolved) >= 256:
+            raise ValueError(f'{location}: больше 256 правил scope')
+        try:
+            # Запрет не является целью чтения: !.env* допустим и сохраняет приоритет.
+            if line.startswith('!'):
+                _, deny = review_scope._rules(['**', line])
+                if not deny[0].isprintable() or ':' in deny[0]:
+                    raise ValueError('Недопустимая маска запрета')
+            else:
+                allow, _ = review_scope._rules([line])
+                orch._path(allow[0], template=True)
+        except ValueError as exc:
+            # Не выдаём текст недоверенной строки, даже в сообщении о ней.
+            unresolved.append({'reason': 'invalid_mask', 'line': number, 'message': f'{location}: {exc}'})
+        else:
+            rules.append(line)
+    if not any(not line.startswith('!') for line in rules):
+        if not unresolved:
+            raise ValueError(f'{project}, задача {task}: в scope нужна хотя бы одна разрешающая маска')
+        rules.clear()
+    return rules, unresolved
+
+
+def expand(root, tasks, *, templates=False):
     """Один обход на проект, без перехода по ссылкам. Явные пути не обязаны существовать."""
     prefixes = {re.split(r'[*?[]', pattern, 1)[0].rpartition('/')[0] for t in tasks for pattern in t.masks}
 
@@ -38,7 +69,7 @@ def expand(root, tasks):
                                  or prefix.startswith(p + '/') for p in prefixes))
         for name in sorted(files):
             sf = prefix + name
-            if not orch._valid_file(sf):
+            if not orch._valid_file(sf, template=templates):
                 continue
             for task in tasks:
                 if not task.matches(sf) or sf in task.files:
@@ -104,7 +135,7 @@ def _intersection(a, b):
         if key in seen:
             continue
         seen.add(key)
-        if not key[1] and a.matches(path) and b.matches(path) and orch._valid_file(path):
+        if not key[1] and a.matches(path) and b.matches(path) and orch._valid_file(path, template=True):
             return True
         if len(path) >= 384:
             continue

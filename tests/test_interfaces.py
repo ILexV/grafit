@@ -1,5 +1,8 @@
+import argparse
 import json
 import os
+
+import pytest
 
 from grafit import interfaces
 
@@ -18,6 +21,65 @@ def test_http_method_and_missing(tmp_path):
     assert rows[0]['providers'][0]['project'] == 'api'
     assert rows[0]['providers'][0]['method'] == 'GET'
     assert 'hidden' not in str(rows)
+
+
+def test_axios_routes_are_matched_before_reporting_missing_or_wrong_method(tmp_path):
+    (tmp_path / 'client.ts').write_text('export const api = axios.create({baseURL: "/api"});')
+    (tmp_path / 'access-hub.ts').write_text('import {api} from "./client";\n'
+                                           'api.get("/v1/access-hub/status");\n'
+                                           'api.post("/v1/access-hub/status");\n'
+                                           'fetch("/v1/access-hub/status");')
+    (tmp_path / 'AccessHubController.cs').write_text('[Route("api/v{version:apiVersion}/access-hub")]\n'
+                                                    'class AccessHubController { [HttpGet("status")] }')
+    rows = interfaces.audit({'app': tmp_path})['findings']
+    assert [(r['source']['line'], r['path'], r['kind']) for r in rows] == [
+        (3, '/api/v1/access-hub/status', 'http_method_mismatch'),
+        (4, '/v1/access-hub/status', 'http_missing_provider')]
+
+
+def test_audit_pages_filter_before_counting_and_require_cross_project_evidence(tmp_path, capsys):
+    roots = {name: tmp_path / name for name in ('api', 'client')}
+    for directory in roots.values():
+        directory.mkdir()
+    (roots['api'] / 'server.ts').write_text('app.post("/remote", save);')
+    (roots['client'] / 'ui.ts').write_text('app.post("/local", save);\n'
+                                          'fetch("/local");\nfetch("/missing");\n'
+                                          'fetch("/remote");\nfetch("/remote");')
+    all_rows = interfaces.audit(roots)
+    assert all_rows['summary'] == {'http_method_mismatch': 3, 'http_missing_provider': 1}
+    filters = dict(kinds=['http_method_mismatch'], cross_project_only=True, limit=1)
+    first = interfaces.audit(roots, **filters)
+    assert first['total'] == 2 and first['summary'] == {'http_method_mismatch': 2}
+    assert first['next_offset'] == 1 and first['truncated']
+    assert first['findings'][0]['source']['line'] == 4
+    assert not interfaces.audit(roots, offset=2, **filters)['findings']
+    assert interfaces.audit(roots, cross_project_only=True)['total'] == 2
+    parser = argparse.ArgumentParser()
+    interfaces.register(parser.add_subparsers())
+    args = parser.parse_args(['interfaces', *map(str, roots.values()), '--kind', 'http_method_mismatch',
+                              '--cross-project-only', '--offset', '1', '--limit', '1'])
+    args.fn(args)
+    last = json.loads(capsys.readouterr().out)
+    assert last['findings'][0]['source']['line'] == 5
+    assert last['next_offset'] is None and not last['truncated'] and last['summary'] == first['summary']
+    with pytest.raises(ValueError):
+        interfaces.audit(roots, offset=-1)
+    with pytest.raises(ValueError):
+        interfaces.audit(roots, kinds=['unknown'])
+
+
+def test_partial_explains_failed_layers_without_returning_contents(tmp_path):
+    (tmp_path / 'broken.ts').write_text('function unfinished() {')
+    (tmp_path / 'binary.ts').write_bytes(b'\0hidden')
+    (tmp_path / 'appsettings.json').write_text('{"ApiUrl":"hidden"')
+    (tmp_path / 'ui.ts').write_text('fetch("/missing");')
+    result = interfaces.audit({'app': tmp_path})
+    assert result['partial'] == ['app']
+    assert result['partial_reasons']['app'] == [
+        {'code': 'invalid_appsettings'},
+        {'code': 'unbalanced_delimiters', 'count': 1, 'files': ['broken.ts']},
+        {'code': 'unreadable_source', 'count': 1, 'files': ['binary.ts']}]
+    assert result['total'] == 1 and 'hidden' not in str(result)
 
 
 def test_declared_ports_and_named_authority(tmp_path):

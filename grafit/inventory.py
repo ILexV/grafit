@@ -19,10 +19,10 @@ _DOCS = {".md", ".mdx", ".markdown", ".rst", ".adoc", ".txt"}
 
 
 def _root(path) -> Path | None:
-    if not isinstance(path, str) or "\0" in path:
+    if not isinstance(path, str) or not path or "\0" in path or common.is_sensitive(path):
         return None
     root = Path(path)
-    return root if root.is_absolute() and ".." not in root.parts else None
+    return root if root.is_absolute() and ".." not in root.parts and root not in (Path(root.anchor), Path.home()) else None
 
 
 def valid_roots() -> dict[str, Path]:
@@ -173,7 +173,7 @@ def _caches(conn) -> dict:
 
 
 def inventory(host: str, port: int, *, days: int = 30, stale: bool = False, orphan: bool = False,
-              sizes: bool = False, show_drift: bool = False) -> dict:
+              sizes: bool = False, show_drift: bool = False, include_orphans: bool = False) -> dict:
     if days < 1:
         raise ValueError("--days должен быть положительным")
     registry, meta = common.load_registry(), common.load_meta()
@@ -183,11 +183,15 @@ def inventory(host: str, port: int, *, days: int = 30, stale: bool = False, orph
     except (RedisError, OSError):
         conn = live = None
     rows = []
+    hidden = 0
     for name in sorted(registry.keys() | (live or set())):
         path = registry.get(name)
         root = _root(path)
         missing = not root or not root.is_dir()
         if orphan and not missing:
+            continue
+        if missing and not (orphan or include_orphans):
+            hidden += 1
             continue
         entry = meta.get(name, {})
         present = name in live if live is not None else None
@@ -195,6 +199,9 @@ def inventory(host: str, port: int, *, days: int = 30, stale: bool = False, orph
         row = {"name": name, "path": path, "registered": name in registry, "available": present,
                "orphan": missing, "copy": copy_kind(name, path), "age_days": age,
                **{key: entry.get(key) for key in ("built_at", "nodes", "edges")}}
+        if missing:
+            row["orphan_reason"] = ("unregistered" if name not in registry else
+                                    "invalid_path" if not root else "directory_unavailable")
         if stale or show_drift:
             f = common.graph_freshness(name, root) if entry and not missing else {}
             row.update(drift(f, root))
@@ -218,14 +225,16 @@ def inventory(host: str, port: int, *, days: int = 30, stale: bool = False, orph
                        graph_json_bytes=_size(common.source_path(root, "graphify-out/graph.json"))
                        if not missing else None)
         rows.append(row)
-    result = {"database_available": live is not None, "projects": rows}
+    result = {"database_available": live is not None, "projects": rows, "hidden_orphans": hidden}
     if sizes:
         result["caches"] = _caches(conn)
     return result
 
 
 def add_list_args(parser):
-    parser.add_argument("--orphan", action="store_true", help="только графы без каталога исходников")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--orphan", action="store_true", help="только графы без каталога исходников")
+    scope.add_argument("--all", action="store_true", help="включить недоступные и незарегистрированные графы")
     parser.add_argument("--stale", action="store_true", help="давно не собраны, изменён код или нет графа/метаданных")
     parser.add_argument("--days", type=int, default=30, help="возраст сборки для --stale, дней (30)")
     parser.add_argument("--drift", action="store_true", help="отставание кода и документации, коммиты и файлы")
@@ -235,13 +244,13 @@ def add_list_args(parser):
 
 def list_projects(args):
     report = inventory(args.host, args.port, days=args.days, stale=args.stale, orphan=args.orphan,
-                       sizes=args.sizes, show_drift=args.drift)
+                       sizes=args.sizes, show_drift=args.drift, include_orphans=args.all)
     if args.json:
         print(json.dumps(report, ensure_ascii=False))
         return
     print("Графы проектов в FalkorDB:" if report["database_available"] else "БД недоступна, только реестр:")
     for row in report["projects"]:
-        tags = [row["copy"], "orphan" if row["orphan"] else None,
+        tags = [row["copy"], row.get("orphan_reason"),
                 "нет в БД" if row["available"] is False else None]
         if row["age_days"] is not None:
             tags.append(f"{row['age_days']} дн.")
@@ -251,6 +260,8 @@ def list_projects(args):
             if key in row:
                 tags.append(f"{key}={row[key] if row[key] is not None else '?'}")
         print(f"  • {row['name']:30} {row['path'] or '(нет в реестре)'}", " · ".join(filter(None, tags)))
+    if report["hidden_orphans"]:
+        print(f"Без доступного каталога: {report['hidden_orphans']} · grafit list --orphan")
     if args.sizes:
         print("Общие кэши (байт):", json.dumps(report["caches"], ensure_ascii=False))
 
@@ -260,6 +271,20 @@ def _command(args):
     try:
         if hasattr(args, "name"):
             print(cleanup.drop(args.name or args.graph, apply=args.apply, host=args.host, port=args.port))
+            return
+        if args.enable or args.disable:
+            if args.graph or args.interval_hours or args.days < 1:
+                raise ValueError("Политика задаётся для всех временных копий, без интервала, --days ≥ 1")
+            policy = common.HOME / "auto-cleanup.json"
+            action = f"включить очистку временных копий старше {args.days} дн." if args.enable else "отключить очистку"
+            if not args.apply:
+                print(f"При refresh --all-stale: {action}. Для сохранения добавьте --apply.")
+                return
+            if args.enable:
+                common.atomic_json(policy, {"days": args.days, "host": args.host, "port": args.port})
+            else:
+                policy.unlink(missing_ok=True)
+            print(f"Политика refresh --all-stale: {action}")
             return
         if args.interval_hours < 0:
             raise ValueError("Интервал не может быть отрицательным")
@@ -286,6 +311,9 @@ def register(sub):
     auto = sub.add_parser("auto-cleanup", allow_abbrev=False,
                           help="очистка старых временных графов только исчезнувших каталогов")
     auto.add_argument("--days", type=int, default=30, help="минимальный возраст сборки в днях (30)")
+    policy = auto.add_mutually_exclusive_group()
+    policy.add_argument("--enable", action="store_true", help="сохранить политику для refresh --all-stale")
+    policy.add_argument("--disable", action="store_true", help="отключить автоматическую очистку при refresh")
     auto.add_argument("--graph", help="ограничить очистку одним графом")
     auto.add_argument("--interval-hours", type=int, default=0, help="повторять через N часов, 0 — один раз")
     for parser in (drop, auto):

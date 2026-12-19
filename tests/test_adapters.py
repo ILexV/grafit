@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from grafit import adapters, common, coordination, orchestration, webapp, workspace
+from grafit import adapters, common, coordination, mcp_server, orchestration, webapp, workspace
 from .test_routes import Graph
 
 
@@ -79,6 +79,46 @@ def test_projects_cli_reads_actual_markers_preserves_exclusions_and_matches_cont
     assert result['order'] == ['data-bus:2026-12-08-order', 'roadmap:2026-12-08-order']
     assert result['indexes']['data-bus']['graph'] == 'data_bus'
     assert 'link.ts' not in json.dumps(result)
+
+
+def test_active_rejects_only_bad_lines_and_expands_safe_templates(projects, capsys):
+    roots = workspace.load(projects)
+    bus, ui = roots.values()
+    (bus / 'src/_env.demo.template').touch()
+    (bus / 'src/_env.production').touch()
+    (bus / 'src/private-key.example').touch()
+    (bus / 'src/_env.example').mkdir()
+    (bus / 'src/_env.example/hidden.ts').touch()
+    _active(bus, 'release', '# Deploy\n\n_env.staging.example\nscripts/release-templates/_env.example\n'
+            'src/**\n!src/skip.ts\nsrc/skip.ts\n../outside.ts\n.env.local\nbad:mask\n!.env*\n')
+    _active(ui, 'release', 'secrets/keys.example\n!src/**\n')
+    _cli('active', '--workspace', projects, '--offline')
+    result = json.loads(capsys.readouterr().out)
+    first, second = result['tasks']
+    assert first['files'] == ['_env.staging.example', 'scripts/release-templates/_env.example',
+                              'src/_env.demo.template']
+    assert first['exclude'] == ['src/skip.ts', '.env*']
+    assert [issue['line'] for issue in first['unresolved']] == [8, 9, 10]
+    for issue in first['unresolved']:
+        assert issue['reason'] == 'invalid_mask'
+        assert all(word in issue['message'] for word in ('data-bus', 'release', str(issue['line'])))
+    assert not second['files'] and second['unresolved'][0]['line'] == 1
+    assert result['truncated'] and all(item['truncated'] for item in result['impact'].values())
+    assert not result['conflicts']
+    assert not any(unsafe in json.dumps(result) for unsafe in (
+        'outside.ts', '.env.local', 'bad:mask', 'keys.example', 'hidden.ts', 'private-key', '_env.production'))
+
+
+def test_active_usage_is_opt_in_and_scoped_to_workspace_graphs(projects, tmp_path, monkeypatch, capsys):
+    log = tmp_path / 'usage.jsonl'
+    monkeypatch.setattr(mcp_server, 'USAGE_LOG', log)
+    log.write_text(''.join(json.dumps({'project': graph, 'tool': 'grafit_search', 'ok': True}) + '\n'
+                           for graph in ('data_bus', 'another_name', 'other')))
+    args = ('active', '--workspace', projects, '--offline', '--project', 'roadmap')
+    _cli(*args)
+    assert 'usage' not in json.loads(capsys.readouterr().out)
+    _cli(*args, '--usage')
+    assert json.loads(capsys.readouterr().out)['usage']['calls'] == 1
 
 
 def test_mixed_scope_detects_uncreated_files_and_globs_before_work_starts(projects):

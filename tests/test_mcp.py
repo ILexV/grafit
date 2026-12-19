@@ -48,6 +48,18 @@ def test_search_kind_filter_empty_suggests_all(env):
     assert "по фильтру kind=prod ничего" in out and "kind=all" in out
 
 
+def test_automation_script_and_empty_hints(env):
+    empty = json.loads(m.grafit_search("установка", kind="automation", output="json"))
+    assert not empty["items"] and "kind=code" in empty["sources"]["t"]["message"]
+    assert "GRAFIT_AUTOMATION=1" in m.grafit_search("установка", kind="automation")
+    script = "scripts/release-templates/install.sh"
+    env["graph"] = FakeGraph([("i", "InstallRelease", "code", script, "L3", 0.12),
+                              ("c", "InstallClass", "code", CODE, "L1", 0.10)])
+    out = m.grafit_search("InstallRelease", kind="automation")
+    assert script in out and CODE not in out
+    assert script in m.grafit_search("InstallRelease", kind="prod")
+
+
 def test_changed_file_marked_and_quote_checked(env):
     env["changed"] = [CODE]
     out = m.grafit_search("доступ", snippet=True)

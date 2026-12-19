@@ -1150,6 +1150,10 @@ def layer_of(sf: str | None) -> str | None:
     return layers.get(".") or ("frontend" if ext in _JS_EXT else None)
 
 
+AUTOMATION_HINT = ("Для обычного кода попробуй kind=code, для руководств — kind=docs, для всех узлов — kind=all. "
+                   "Инструкции агентов и скрытый CI требуют GRAFIT_AUTOMATION=1 при индексации.")
+
+
 def kind_matches(sf: str | None, ft: str | None, kind: str) -> bool:
     """Подходит ли узел под режим фильтра: all|code|tests|docs|prod|frontend|backend|automation."""
     if kind == "all":
@@ -1159,7 +1163,16 @@ def kind_matches(sf: str | None, ft: str | None, kind: str) -> bool:
         if automation(sf or ""):
             return kind == "automation"
         if kind == "automation":
-            return False
+            # Фильтр поиска шире опциональной индексации скрытых каталогов:
+            # скрипты поставки остаются доступны также в prod и code.
+            from .extractors import language
+            path = (sf or "").lower().replace("\\", "/")
+            name = path.rsplit("/", 1)[-1]
+            return (language(path) in {"Bash", "PowerShell", "AWK", "jq", "Dockerfile", "systemd"}
+                    or name in {"makefile", "jenkinsfile", "justfile"}
+                    or (name.endswith((".yaml", ".yml")) and name.startswith(("compose.", "docker-compose.")))
+                    or (ft == "code" and any(p in {"scripts", "deploy", "ci", "hooks", "automation"}
+                                              for p in path.split("/")[:-1])))
     is_test = is_test_path(sf)
     if kind == "tests":
         return is_test

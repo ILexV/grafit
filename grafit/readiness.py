@@ -9,7 +9,7 @@ import shutil
 from . import common, offline
 from ._mcp_probe import call, candidate, probe
 from ._readiness_smoke import TOOLS, smoke
-from ._role_access import CLIENTS, record, role_access, role_summary
+from ._role_access import CLIENTS, missing_role_hints, record, role_access, role_summary
 
 __all__ = ['register', 'role_access', 'role_summary', 'smoke']
 
@@ -91,17 +91,29 @@ def diagnose(root: Path, *, client=None, role=None, session=None, evidence=None,
         raise ValueError('Для диагностики сессии нужны --client, --role и --session')
     if evidence:
         record(root, client, role, session, evidence)
-    commands = {}
-    rows = role_access(root, client, role, session, invocations=commands)
+    commands, available_roles = {}, {}
+    rows = role_access(root, client, role, session, invocations=commands, available_roles=available_roles)
+    hints = []
+    if role is not None and not rows:
+        hints.extend(missing_role_hints(role, available_roles))
     env = dict(GRAFIT_HOME=str(common.HOME.absolute()), GRAFIT_USAGE_LOG='0', GRAFIT_MCP_REFRESH='0',
                GRAFIT_HOST=os.getenv('GRAFIT_HOST') or host or 'localhost',
                GRAFIT_PORT=os.getenv('GRAFIT_PORT') or str(port or 6399), GRAFIT_TOOLS='all')
     graph = probe(root, candidate('mcp_server'), env, _graph_check(root), timeout=30)
     from . import installer
     try:
-        instructions = installer.instruction_status(root)['status']
+        rules = installer.instruction_status(root, client=client)
     except (ValueError, OSError):
-        instructions = 'unsupported'
+        rules = dict(status='unsupported', ok=False, problems=['Невозможно безопасно прочитать инструкции.'])
+    hints.extend(rules['problems'])
+    if rules['status'] == 'missing':
+        target = 'CLAUDE.md' if client == 'claude' else 'AGENTS.md' if client else 'CLAUDE.md или AGENTS.md'
+        hints.append(f'Не найден блок Grafit с версией в {target}. Предпросмотр: '
+                     f'grafit setup --client {client or "<клиент>"} --preview')
+    elif rules['status'] in ('modified', 'incompatible', 'outdated'):
+        hints.append('Сверь версии: grafit instructions --check. Не обновляй инструкции при активных задачах.')
+    if graph.get('graph') == 'missing':
+        hints.append('Нет графа для этого корня. Сверь путь в grafit list и укажи каталог: grafit readiness <путь>.')
     checks = {}
     selected = []
     for row in rows:
@@ -130,9 +142,10 @@ def diagnose(root: Path, *, client=None, role=None, session=None, evidence=None,
         if client or role or row['config'] != 'missing' or row['role'] != 'default':
             selected.append(row['ok'])
     ok = (bool(selected) and all(selected) and graph.get('graph') == 'ready'
-          and graph.get('embed') != 'unverified' and instructions == 'current')
-    return dict(ok=ok, scope='session' if session else 'project', mcp=graph, instructions=instructions,
-                roles=rows, error=None if selected else 'role_or_client_missing')
+          and graph.get('embed') != 'unverified' and rules['ok'])
+    return dict(ok=ok, scope='session' if session else 'project', mcp=graph, instructions=rules['status'],
+                instruction_details=rules, roles=rows, available_roles=available_roles, hints=hints,
+                error=None if selected else 'role_or_client_missing')
 
 
 def _run(args):
@@ -153,6 +166,8 @@ def _run(args):
                 print(name, status)
         else:
             print('MCP:', result['mcp'], 'instructions:', result['instructions'])
+            for hint in result['hints']:
+                print(hint)
             for row in result['roles']:
                 print(f"{row['client']}/{row['role']} config={row['config']} handshake={row['handshake']} "
                       f"policy={row['access']} session={row['runtime']} ({row['available']}/{row['total']})")
@@ -168,7 +183,8 @@ def register(sub):
     parser = sub.add_parser('readiness', help='готовность проекта, прав роли и MCP; --smoke перед обновлением')
     parser.add_argument('root', type=Path, nargs='?')
     parser.add_argument('--client', choices=CLIENTS)
-    parser.add_argument('--role')
+    parser.add_argument('--role', help='имя профиля агента; для основного чата Claude — default, '
+                        'для субагента — name из .claude/agents/*.md')
     parser.add_argument('--require', action='append', choices=TOOLS, default=[], help='обязательный инструмент')
     parser.add_argument('--session', help='ID сессии; нужны --client и --role')
     parser.add_argument('--evidence', type=Path, help='JSON экспорта активной сессии: root, client, role, session, '

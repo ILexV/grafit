@@ -85,8 +85,10 @@ def _server(client, cfg, settings):
     spec = env.get('GRAFIT_TOOLS', os.getenv('GRAFIT_TOOLS', 'all'))
     if not isinstance(spec, str) or '$' in spec or '{' in spec:
         return 'unsupported', ''
-    # Do not execute overrides or silently probe another registry/endpoint.
-    if set(env) - {'GRAFIT_TOOLS', 'GRAFIT_USAGE_LOG', 'GRAFIT_MCP_REFRESH', 'GRAFIT_THREADS'}:
+    # Workspace and agent scope tool calls, not the catalogue or grafit_status.
+    # Never pass their values to the probe, or accept registry/endpoint overrides.
+    if env.keys() - {'GRAFIT_TOOLS', 'GRAFIT_USAGE_LOG', 'GRAFIT_MCP_REFRESH', 'GRAFIT_THREADS',
+                     'GRAFIT_WORKSPACE', 'GRAFIT_AGENT_ID'} or not all(isinstance(v, str) for v in env.values()):
         return 'unsupported', ''
     return 'configured', spec
 
@@ -194,7 +196,7 @@ def _summary(states, granted, mixed):
     return next(s for s in ('denied', 'unsupported', 'missing', 'unverified') if s in states)
 
 
-def role_access(root: Path, client=None, role=None, session=None, *, invocations=None) -> list[dict]:
+def role_access(root: Path, client=None, role=None, session=None, *, invocations=None, available_roles=None) -> list[dict]:
     root = root.resolve()
     rows = []
     for key in ([client] if client else CLIENTS):
@@ -209,6 +211,12 @@ def role_access(root: Path, client=None, role=None, session=None, *, invocations
             profiles = _roles(root, key, cfg)
         except (TypeError, ValueError, OSError, RecursionError):
             status, spec, profiles = 'unsupported', '', _roles(root, key, {})
+        if key == 'claude':
+            # The main chat still exists when the project also defines subagents.
+            # Never replace a real (possibly restricted or invalid) default profile.
+            profiles.setdefault('default', {})
+        if available_roles is not None:
+            available_roles[key] = sorted(profiles)
         enabled = set(TOOLS)
         if spec and spec.strip().lower() != 'all':
             try:
@@ -220,7 +228,7 @@ def role_access(root: Path, client=None, role=None, session=None, *, invocations
             cmd = cfg['mcp' if key == 'opencode' else 'mcpServers']['grafit']['command']
             invocations[key] = (cmd[0] if key == 'opencode' else cmd, spec)
         for name, profile in profiles.items():
-            if role and role != name:
+            if role is not None and role != name:
                 continue
             observed = _observations(root, key, name, session)
             tools = {}
@@ -240,6 +248,21 @@ def role_access(root: Path, client=None, role=None, session=None, *, invocations
                              available=sum(v['runtime'] == 'verified' for v in tools.values()),
                              total=len(tools), tools=tools))
     return rows
+
+
+def missing_role_hints(role, available_roles):
+    name = role if _ID.fullmatch(role) and role not in ('.', '..') else '<имя>'
+    for client, roles in available_roles.items():
+        yield f'{client}: роли проекта: {", ".join(roles)}.'
+        if client == 'claude':
+            yield ('CLAUDE.md задаёт инструкции, GRAFIT_TOOLS в .mcp.json — набор инструментов сервера, '
+                   'а не роль Claude. Для основного чата: '
+                   'grafit readiness --client claude --role default. '
+                   f'Для субагента проверь .claude/agents/{name}.md и поле name в YAML.')
+        elif client == 'opencode':
+            yield 'Проверь agent в opencode.json(c) или профили .opencode/agents/ и .opencode/agent/.'
+        else:
+            yield f'Проверь .omp/agents/{name}.md и поле name в YAML.'
 
 
 def role_summary(root: Path, *, access=None) -> list[dict]:

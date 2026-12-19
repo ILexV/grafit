@@ -1,7 +1,7 @@
 """Static interface evidence. Never execute delivery scripts or return config values."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from hashlib import blake2b
 import json
 import os
@@ -20,6 +20,8 @@ _DELIVERY = re.compile(r'install|deploy|staging|provision|setup|delivery|bootstr
 
 _LOCAL = {c._host(name) for name in ('localhost', '127.0.0.1', '[::1]')}
 _ANY = {c._host(name) for name in ('+', '*', '0.0.0.0')}
+_KINDS = {'http_authority_mismatch', 'http_port_mismatch', 'http_method_mismatch', 'http_missing_provider',
+          'config_missing_key', 'config_unknown_key', 'bash_script_drift', 'bash_function_drift'}
 
 
 def _compose_ports(text, loc, ports):
@@ -90,9 +92,8 @@ def _http(indexes, ports):
                 ports[index.project, h].setdefault(port, loc)
     verbs = {method for index in indexes for method, _ in index.routes}
     for index in indexes:
-        for site, loc in sorted(index.sources, key=lambda item: item[1]):
-            if site.role != 'call':
-                continue
+        calls = (item for item in index.resolved_sources() if item[0].role == 'call')
+        for site, loc in sorted(calls, key=lambda item: item[1]):
             matches = c._candidates(indexes, site)[1]
             if matches:
                 if issue := _authority_issue(site, matches, ports):
@@ -240,7 +241,7 @@ def _delivery(root, index, files, aliases, copies, ports):
         scan.watch[root / rel] = c._signature(st)
         text = c._read(root, rel, parent, entry.name, st)
         if text is None:
-            scan.partial = True
+            scan.errors.add('unreadable_delivery_file')
             return
         loc = c._Location(index.project, rel, 1)
         if layer == 'compose':
@@ -253,7 +254,7 @@ def _delivery(root, index, files, aliases, copies, ports):
             try:
                 files[loc] = layer, _settings(text)
             except (ValueError, RecursionError):
-                scan.partial = True
+                scan.errors.add('invalid_appsettings')
         else:
             keys, mappings = _names(text, layer)
             aliases.update({(index.project, key): value for key, value in mappings.items()})
@@ -264,13 +265,27 @@ def _delivery(root, index, files, aliases, copies, ports):
         c._walk(root, fd, '', scan, visit)
     finally:
         os.close(fd)
-    return scan.partial
+    return scan.errors
 
 
-def audit(roots: dict[str, Path], *, limit=50) -> dict:
-    if not roots or not 1 <= limit <= 500:
-        raise ValueError('Укажите проекты и limit от 1 до 500')
-    indexes, files, aliases, copies, partial = [], {}, {}, defaultdict(list), []
+def _cross_project(row):
+    # Отсутствие поставщика — не свидетельство вызова другого проекта.
+    source = row['source']['project']
+    if 'target' in row:
+        return row['target']['project'] != source
+    for ref in (*row.get('providers', ()), *row.get('bindings', ())):
+        if (ref if isinstance(ref, str) else ref['project']) != source:
+            return True
+    return False
+
+
+def audit(roots: dict[str, Path], *, limit=50, offset=0, kinds=None, cross_project_only=False) -> dict:
+    if not roots or not 1 <= limit <= 500 or offset < 0:
+        raise ValueError('Укажите проекты, limit от 1 до 500 и offset от 0')
+    selected = set(kinds or _KINDS)
+    if not selected <= _KINDS:
+        raise ValueError('Допустимые kinds: ' + ', '.join(sorted(_KINDS)))
+    indexes, files, aliases, copies, partial = [], {}, {}, defaultdict(list), {}
     ports = defaultdict(dict)
     for project, path in sorted(roots.items()):
         root = Path(path).absolute()
@@ -278,17 +293,37 @@ def audit(roots: dict[str, Path], *, limit=50) -> dict:
             raise ValueError('Недопустимый корень проекта')
         index = c._index(project, root)
         indexes.append(index)
-        if index.partial or _delivery(root, index, files, aliases, copies, ports) or index.invalid:
-            partial.append(project)
-    findings = []
+        errors = set(index.errors)
+        if not index.partial:
+            errors.update(_delivery(root, index, files, aliases, copies, ports))
+        reasons = [{'code': code} for code in sorted(errors)]
+        if index.invalid:
+            invalid = defaultdict(list)
+            for path in sorted(index.invalid):
+                code = 'unbalanced_delimiters' if path in index.files else 'unreadable_source'
+                invalid[code].append(path)
+            reasons.extend({'code': code, 'count': len(paths), 'files': paths[:8]}
+                           for code, paths in sorted(invalid.items()))
+        if reasons:
+            partial[project] = reasons
+    findings, counts = [], Counter()
     total = 0
-    for rows in (_http(indexes, ports), _config(files, aliases), _drift(copies)):
+    for group, rows in (('http', _http(indexes, ports)), ('config', _config(files, aliases)),
+                        ('bash', _drift(copies))):
+        if not any(kind.startswith(group + '_') for kind in selected):
+            continue
         for row in rows:
-            total += 1
-            if len(findings) < limit:
+            if row['kind'] not in selected or (cross_project_only and not _cross_project(row)):
+                continue
+            if offset <= total < offset + limit:
                 findings.append(row)
-    return {'projects': sorted(roots), 'partial': partial, 'inferred': True, 'total': total,
-            'truncated': total > limit, 'findings': findings}
+            total += 1
+            counts[row['kind']] += 1
+    more = total > offset + limit
+    return {'projects': sorted(roots), 'partial': list(partial), 'partial_reasons': partial,
+            'inferred': True, 'total': total, 'summary': dict(sorted(counts.items())),
+            'offset': offset, 'limit': limit, 'next_offset': offset + limit if more else None,
+            'truncated': more, 'findings': findings}
 
 
 def _run(args):
@@ -300,11 +335,18 @@ def _run(args):
         if not name or not path or name in roots:
             raise ValueError('Нужны уникальные проекты [имя=]путь')
         roots[name] = Path(path)
-    print(json.dumps(audit(roots, limit=args.limit), ensure_ascii=False, indent=2))
+    result = audit(roots, limit=args.limit, offset=args.offset, kinds=args.kinds,
+                   cross_project_only=args.cross_project_only)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
 def register(sub):
     parser = sub.add_parser('interfaces', help='Сверить HTTP, имена настроек и копии Bash между проектами')
     parser.add_argument('roots', nargs='+', metavar='[NAME=]PATH')
     parser.add_argument('--limit', type=int, default=50)
+    parser.add_argument('--offset', type=int, default=0)
+    parser.add_argument('--kind', dest='kinds', action='append', choices=sorted(_KINDS),
+                        help='Вид расхождения; можно указать несколько раз')
+    parser.add_argument('--cross-project-only', action='store_true',
+                        help='Только расхождения со свидетельствами из разных проектов')
     parser.set_defaults(fn=_run)

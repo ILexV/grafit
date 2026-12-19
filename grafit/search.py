@@ -248,7 +248,7 @@ def search_ex(graph, qvec, question, k=8, cand=60, test_penalty=0.5,
            k, cand, test_penalty, drop_generic, hybrid, rrf_c, lex_weight, kind, dedupe,
            hide_fragments, collapse, _vcand, STRONG_DIST, NONE_DIST, STRONG_GAP,
            exclude, dictionary, language)
-    return query_cache.cached("search", key, compute)
+    return query_cache.cached("search", ("automation-v2", key) if kind == "automation" else key, compute)
 
 
 def _search(graph, qvec, question, k, cand, test_penalty, drop_generic, reranker,

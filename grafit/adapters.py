@@ -22,7 +22,7 @@ def _active(args):
         from . import mcp_server
         mcp_server.HOST, mcp_server.PORT = args.host, args.port
         graphs = mcp_server._workspace_graphs(roots, required=False)
-    result = orchestration.analyze(roots, graphs, limit=args.limit)
+    result = orchestration.analyze(roots, graphs, limit=args.limit, usage=args.usage)
     print(json.dumps(result, ensure_ascii=False))
 
 
@@ -203,6 +203,7 @@ def register(sub):
     p.add_argument('--project', action='append', help='id проекта (можно повторять, по умолчанию все)')
     p.add_argument('--adapter', help='JSON-карта полей и путей внешнего конвейера')
     p.add_argument('--offline', action='store_true', help='без подключения к FalkorDB')
+    p.add_argument('--usage', action='store_true', help='добавить локальную статистику вызовов Grafit')
     p.add_argument('--limit', type=int, default=30)
     p.set_defaults(fn=_active)
     p = sub.add_parser('dashboard', help='поток SSE Grafit из stdin → события панели или status-feed v1')

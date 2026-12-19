@@ -140,6 +140,7 @@ def active_ids(root: Path) -> list[str]:
 
 def active_tasks(roots: dict[str, Path]) -> list[dict]:
     """Снимок активных деклараций без мутации конвейера и без чтения сессий."""
+    from ._task_scope import import_scope
     config = roots.adapter if isinstance(roots, Roots) else _adapter()
     tasks = []
     for project, root in roots.items():
@@ -153,9 +154,9 @@ def active_tasks(roots: dict[str, Path]) -> list[dict]:
             else:
                 scope = config['scope'].replace('{task}', name)
                 files = review_scope._document(root, scope, '.txt')
-            allow, deny = review_scope._rules(files)
+            rules, unresolved = import_scope(project, name, files)
             tasks.append({'project': project, 'task': name, 'agent': _field(row, config['agent']) or project,
-                          'files': allow + ['!' + f for f in deny]})
+                          'files': rules, 'unresolved': unresolved})
     counts = Counter(t['task'] for t in tasks)
     for task in tasks:
         if counts[task['task']] > 1:

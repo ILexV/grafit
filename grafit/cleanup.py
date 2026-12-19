@@ -1,6 +1,7 @@
 """Удаление зарегистрированных графов. Исходники и общие кэши никогда не удаляются."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from . import common, sources
@@ -71,6 +72,18 @@ def drop(name: str, *, apply: bool = False, host: str = "localhost", port: int =
     if not removed:
         raise RuntimeError(f"{target}: {result}")
     return f"{target}: {result}"
+
+
+def scheduled(host: str, port: int, *, dry_run: bool):
+    """Только явное согласие для конкретной БД, только после общего refresh."""
+    path = common.HOME / "auto-cleanup.json"
+    if not path.exists() or path.is_symlink():
+        return
+    policy = json.loads(path.read_bytes())
+    if not isinstance(policy, dict) or type(policy.get("days")) is not int or policy["days"] < 1:
+        raise ValueError("Некорректная политика auto-cleanup; очистка отменена")
+    if (policy.get("host"), policy.get("port")) == (host, port):
+        yield from cleanup_stale(host=host, port=port, temporary_days=policy["days"], apply=not dry_run)
 
 
 def cleanup_stale(*, apply: bool = False, graph: str | None = None,

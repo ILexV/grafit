@@ -378,6 +378,8 @@ def _lookup(question, project, projects, k, kind, offset, snippet, neighbors, **
         if res.get("strategy"):
             sources[name]["strategy"] = res["strategy"]
         if empty:
+            if kind == "automation":
+                empty += " " + common.AUTOMATION_HINT
             sources[name]["message"] = empty
             continue
         for rank, row in enumerate(res["rows"]):
@@ -459,6 +461,7 @@ def grafit_search(question: str, k: int = 8, project: str = "", kind: str = "pro
                   rerank: str = "auto", language: str = "", include_temporary: bool = False) -> str:
     """Где реализовано X — «где проверяется доступ к филиалу». Текст, имя, ошибка или stack trace.
     kind: prod|code|tests|docs|frontend|backend|automation|all. exclude — слои или пути. output: text|compact|json.
+    automation: скрипты установки и CI, Dockerfile, systemd, проиндексированные инструкции и хуки.
     projects: до 8 графов вместо project. offset,k — страница. rewrite — переформулировать слабый запрос.
     rerank: auto|off|on. Пусто ≠ кода нет."""
     result = _lookup(question, project, projects, k, kind, offset,
@@ -782,9 +785,11 @@ def grafit_find_path(source: str, target: str, project: str = "", max_hops: int 
 
 @_tool
 def grafit_list_projects(output: str = "text") -> str:
-    """Какие проекты залиты в grafit (имя графа → путь)."""
-    reg = common.load_registry()
-    gs = sorted(common.list_graphs(HOST, PORT))
+    """Загруженные проекты с доступным каталогом. Для диагностики остальных: grafit list --orphan."""
+    from ._archives import live_graphs
+    from .inventory import valid_roots
+    reg = {name: str(path) for name, path in valid_roots().items()}
+    gs = sorted(reg.keys() & live_graphs(common.connect(HOST, PORT)))
     _stat_set(n=len(gs))
     if output == "json":
         return reports.compact({"projects": {g: reg.get(g) for g in gs}})
@@ -860,7 +865,8 @@ def grafit_health(project: str = "") -> dict:
 @_tool
 def grafit_contracts(query: str = "", project: str = "", projects: list[str] | None = None,
                      offset: int = 0, limit: int = 30) -> dict:
-    """Связи HTTP, WS, DTO, RabbitMQ, Kafka и MassTransit. query — имя или файл; projects — до 8 репозиториев."""
+    """HTTP, WS, DTO, RabbitMQ, Kafka и MassTransit. query — маршрут, имя или файл; projects — до 8 репозиториев.
+    При явном запросе kind=provider без source означает найденный маршрут без подтверждённого клиента."""
     roots = _workspace(project, projects)
     rows = contracts.links(roots, query)
     return {"projects": list(roots), "total": len(rows), **reports.page(rows, offset, limit)}
@@ -1083,20 +1089,19 @@ def grafit_usage(project: str = "", projects: list[str] | None = None) -> dict:
 @_tool
 def grafit_orchestrate(projects: list[str], tasks: list[dict] | None = None,
                        architecture: dict[str, dict[str, str]] | None = None,
-                       limit: int = 30, offline: bool = False, active: bool = False) -> dict:
+                       limit: int = 30, offline: bool = False, active: bool = False, usage: bool = False) -> dict:
     """Оркестратору: пересечения, зависимости, влияние, дубли, индексы и схема. 1–8 проектов,
     до 32 задач {task, agent, project, files?: [путь], symbols?: [селектор], change?:
     edit|add|delete|rename|signature|read, depends_on?: [task]}. architecture: {проект: {путь: id узла}}.
-    Без tasks импортирует активные задачи, active=true добавляет их к ручным. offline=true — без БД."""
+    Без tasks импортирует активные задачи, active=true добавляет их к ручным. offline=true — без БД.
+    usage=true добавляет статистику вызовов."""
     from . import orchestration
     if not projects:
         raise ValueError("Явно укажи проекты оркестратора")
     roots = _workspace("", projects)
     graphs = {} if offline else _workspace_graphs(roots, required=False)
-    result = orchestration.analyze(roots, graphs, tasks, architecture=architecture, limit=limit, active=active)
-    names = [i["graph"] for i in result["indexes"].values() if i["graph"]]
-    result["usage"] = telemetry.summary(USAGE_LOG, names, {task["agent"] for task in result["tasks"]})
-    return result
+    return orchestration.analyze(roots, graphs, tasks, architecture=architecture, limit=limit,
+                                 active=active, usage=usage)
 
 
 @_tool
@@ -1154,12 +1159,16 @@ def grafit_check_changes(project: str = "", base: str = "HEAD", include_untracke
 
 
 @_tool
-def grafit_interfaces(projects: list[str], limit: int = 50) -> dict:
-    """Сверить HTTP, ключи конфигурации и расхождения скриптов между указанными проектами."""
+def grafit_interfaces(projects: list[str], limit: int = 50, offset: int = 0,
+                      kinds: list[str] | None = None, cross_project_only: bool = False) -> dict:
+    """Сверить HTTP, ключи конфигурации и скрипты. cross_project_only — только между проектами.
+    kinds — виды из summary. Для следующей страницы передай next_offset как offset.
+    Причины неполного сканирования — partial_reasons."""
     from . import interfaces
     if len(set(projects)) < 2:
         raise ValueError("Укажи минимум два проекта для сравнения")
-    return interfaces.audit(_workspace("", projects), limit=limit)
+    return interfaces.audit(_workspace("", projects), limit=limit, offset=offset,
+                            kinds=kinds, cross_project_only=cross_project_only)
 
 
 @_tool
