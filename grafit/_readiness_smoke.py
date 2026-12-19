@@ -44,6 +44,9 @@ _CASES = {
     'batch': {'calls': [{'tool': 'status', 'arguments': {'output': 'json'}}]},
     'check_changes': {'project': _PROJECT, 'base': 'HEAD'},
     'interfaces': {'projects': [_PROJECT, _OTHER]}, 'handoff': {'project': _PROJECT},
+    'report': {'tool': 'search', 'category': 'success', 'description': 'Found invoice total'},
+    'task_feedback': {'task': 'invoice', 'outcome': 'completed', 'usefulness': 5},
+    'feedback_summary': {}, 'feedback_issues': {}, 'feedback_backlog': {}, 'feedback_verify': {},
 }
 TOOLS = tuple('grafit_' + key for key in _CASES)
 
@@ -192,7 +195,7 @@ def smoke() -> dict:
             model = _model(base)
             env = dict(PATH=os.defpath, HOME=tmp, TMPDIR=tmp, GIT_CONFIG_NOSYSTEM='1',
                        GRAFIT_HOME=str(base / 'state'), GRAFIT_OFFLINE='1', GRAFIT_MCP_REFRESH='0',
-                       GRAFIT_TOOLS='all', GRAFIT_THREADS='2', GRAFIT_HOST='127.0.0.1',
+                       GRAFIT_TOOLS='developer', GRAFIT_THREADS='2', GRAFIT_HOST='127.0.0.1',
                        HF_HUB_OFFLINE='1', HF_HUB_DISABLE_TELEMETRY='1', TRANSFORMERS_OFFLINE='1')
             stage = 'fixture_failed'
             root = _fixture(base, _PROJECT, env)

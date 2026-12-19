@@ -57,6 +57,7 @@ def test_scoped_api_blocks_other_projects_settings_and_workspace_drift(projects,
     assert _request(app, 'configure', token=t['retail'], body={'project': 'shop'}).status_code == 403
     for role in ('reader', 'retail'):
         assert _request(app, 'quality', token=t[role], body={'project': 'shop'}).status_code == 403
+        assert _request(app, 'feedback', token=t[role], body={'project': 'shop'}).status_code == 403
     assert _request(app, 'tasks', token=t['reader'], body={'project': 'shop'}).status_code == 403
     assert _request(app, 'events?after=-2', token=t['retail']).status_code == 400
     common.save_registry({'shop': str(projects['docs'])})
@@ -111,6 +112,63 @@ def test_ui_enforces_host_cookie_origin_and_preview(projects, monkeypatch):
             assert common.load_config() == {'model': 'current', 'chosen_model': 'next', 'dim': 768}
             assert (await client.post(url, json=data)).status_code == 400
     asyncio.run(run())
+
+
+def test_feedback_limits_every_result_to_local_grants_and_filters_pages(projects, monkeypatch):
+    from grafit import feedback
+    monkeypatch.setenv('GRAFIT_FEEDBACK', '1')
+    for project, agent in [('shop', 'Claude'), ('docs', 'other')]:
+        issue = feedback.report(project, 'grafit_search', 'ranking', 'Слишком низкая позиция',
+                                agent=agent, file='config.py', line=2)
+        feedback.task_feedback(project, 'ranking', 'completed', 4, agent=agent, suggestions=[f'Предложение: {agent}'])
+        feedback.implicit(project, 'grafit_search', 'parser_partial_py', agent=agent)
+        feedback.record_check(issue['id'], project, 'confirmed', f'Проверка: {agent}')
+    feedback.report('shop', 'grafit_impact', 'wrong_dependency', 'Не вызывается', agent='OMP')
+    app = webapp.create_app(ui=web_service.Workspace('ui', ['shop']))
+
+    async def run():
+        url = '/api/v1/feedback'
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://localhost:6402') as client:
+            await client.get('/')
+            client.headers['X-Grafit'] = '1'
+            for invalid in ({'project': 'docs'}, {'project': ['shop', 'docs']}, {'projects': ['docs']}):
+                assert (await client.post(url, json=invalid)).status_code == 403
+            for invalid in ({'offset': -1}, {'days': True}, {'limit': 0}):
+                assert (await client.post(url, json=invalid)).status_code == 400
+            page = await client.post(url, json={'limit': 1})
+            assert page.status_code == 200
+            first = page.json()
+            assert first['total'] == first['summary']['reports'] == 2
+            assert first['summary']['tasks'] == 1 and first['summary']['implicit'] == {'parser_partial_py': 1}
+            assert first['signal_labels']['parser_partial_py'] == 'Неполный разбор: py'
+            tasks = (await client.post(url, json={'view': 'tasks'})).json()
+            assert tasks['total'] == 1 and tasks['items'][0]['suggestions'] == ['Предложение: Claude']
+            denied = await client.post(url, json={'view': 'tasks', 'project': 'docs'})
+            assert denied.status_code == 403
+            assert (await client.post(url, json={'view': 'tasks', 'agent': 'other'})).json()['total'] == 0
+            assert first['next_offset'] == 1 and len(first['items']) == 1
+            second = (await client.post(url, json={'limit': 1, 'offset': first['next_offset']})).json()
+            assert second['next_offset'] is None and second['items'][0]['id'] != first['items'][0]['id']
+            data = {'project': 'shop', 'days': 7, 'agent': 'Claude', 'category': 'ranking', 'status': 'confirmed'}
+            result = await client.post(url, json=data)
+            assert 'other' not in result.text and 'docs' not in result.text
+            filtered = result.json()
+            assert filtered['summary']['confirmed'] == filtered['total'] == 1
+            item = filtered['items'][0]
+            assert item['count'] == 1 and item['projects'] == ['shop']
+            assert item['examples'][0]['file'] == 'config.py' and item['history'][-1]['reason'] == 'Проверка: Claude'
+            assert (await client.post(url, json={**data, 'version': '0.0.0'})).json()['total'] == 0
+    asyncio.run(run())
+
+
+def test_feedback_all_projects_includes_multiple_granted_roots(projects, monkeypatch):
+    from grafit import feedback
+    monkeypatch.setenv('GRAFIT_FEEDBACK', '1')
+    for project in projects:
+        feedback.report(project, 'grafit_search', 'ranking', 'Слишком низкая позиция', agent='Claude')
+    ui = web_service.Workspace('ui', list(projects))
+    assert ui.dispatch('POST', 'feedback', {'project': ''}, 'local')['summary']['reports'] == 2
+    assert ui.dispatch('POST', 'feedback', {'project': 'shop'}, 'local')['summary']['reports'] == 1
 
 
 def test_quality_filters_metrics_checks_real_files_and_separates_declared_from_observed(projects, monkeypatch):

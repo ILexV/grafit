@@ -155,6 +155,44 @@ progress::-moz-progress-bar { background: var(--violet); }
 .tree summary .badge { margin-right: 9px; }
 .tree details:not([open]) + ul { display: none; }
 
+/* Agent feedback */
+#feedback .controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+#feedback .controls button { flex: 1 0 auto; white-space: nowrap; padding-inline: 10px; }
+#feedback .metrics { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+#feedback .metric { display: flex; flex-direction: column; justify-content: space-between; padding: 16px; }
+.task-feedback strong { display: block; margin-top: 10px; font-size: 14px; }
+.task-feedback ul { padding-left: 20px; color: var(--slate); }
+.issue { border-top: 1px solid var(--line); }
+.issue summary { display: flex; flex-wrap: wrap; gap: 6px 15px; align-items: center; padding: 15px 0; font-size: 13px; font-weight: 400; }
+.issue summary::before { content: ''; width: 7px; height: 7px; border: solid var(--violet); border-width: 0 2px 2px 0; transform: rotate(-45deg); }
+.issue[open] summary::before { transform: rotate(45deg); }
+.issue summary:hover strong, .issue[open] summary strong { color: var(--violet); }
+.issue-description { flex: 1 1 280px; min-width: 0; }
+.issue-description strong { display: block; font-size: 15px; margin-top: 3px; white-space: pre-wrap; }
+.issue:not([open]) strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.issue .badge { justify-content: center; min-width: 140px; }
+.issue .badge:last-child { min-width: 112px; }
+.issue .feedback-info { background: var(--soft); margin: 0 0 16px; padding: 16px; border-radius: 10px; font-size: 14px; }
+.feedback-info h3 { margin-top: 15px; }
+.feedback-info .row { margin: 6px 0; }
+@media (min-width: 1450px) {
+  #feedback .controls { grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(0, 1.5fr) minmax(0, 1.2fr) auto; }
+}
+@media (max-width: 1150px) {
+  .issue-description { flex-basis: calc(100% - 25px); }
+}
+@media (min-width: 851px) and (max-width: 930px) {
+  #feedback .controls button { padding-inline: 4px; }
+  #feedback .controls .row { gap: 6px; }
+}
+@media (max-width: 720px) {
+  #feedback .controls, #feedback .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  #feedback .metric:last-child, #feedback .controls .row { grid-column: 1 / -1; }
+  #feedback .controls label:has([name=category]) { grid-column: 1 / -1; grid-row: 3; }
+  .issue summary { gap: 8px 12px; }
+  .issue .badge, .issue .badge:last-child { min-width: 0; }
+}
+
 @media (max-width: 1120px) {
   :root { --rail: 206px; }
   aside { padding-inline: 10px; }

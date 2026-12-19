@@ -214,6 +214,16 @@ def after_update(args):
             _update_containers(args, cfg)
     if not args.skip_instructions:
         _instructions(args.apply, auto_apply=getattr(args, 'auto_apply', False), include=getattr(args, 'include', None))
+    if args.apply and not getattr(args, 'containers_only', False):
+        import sqlite3
+        from . import feedback_replay
+        try:
+            report = feedback_replay.verify(upgrade=True, host=args.host, port=args.port)
+        except (OSError, ValueError, sqlite3.Error):
+            print('Не удалось проверить замечания после установки. Повторите grafit feedback verify.')
+        else:
+            if report['checked']:
+                print('Проверка замечаний:', json.dumps(report, ensure_ascii=False))
 
 
 def update(args):

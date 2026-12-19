@@ -627,9 +627,137 @@ function renderQuality(target, {metrics, index, roles}) {
       text(`Возможных повторных использований: ${number(implicit.reuse)}`))));
 }
 
+const feedbackForm = form('feedback');
+const feedbackStates = new Map(Object.entries({
+  new: 'Новое', confirmed: 'Подтверждено', unverified: 'Требует проверки', not_reproduced: 'Не воспроизведено',
+  fixed: 'Исправлено', regression: 'Регрессия', closed: 'Закрыто'
+}));
+const feedbackCategories = new Map(Object.entries({
+  false_positive: 'Ложное срабатывание', false_negative: 'Пропущенный результат', ranking: 'Ошибка ранжирования',
+  wrong_dependency: 'Неверная зависимость', missing_dependency: 'Пропущенная зависимость', parse_error: 'Ошибка разбора',
+  unsupported: 'Нет поддержки конструкции', stale_index: 'Устаревший индекс', slow: 'Медленная работа',
+  verbose: 'Избыточный ответ', unclear: 'Непонятный ответ', feature: 'Недостающая возможность',
+  error: 'Ошибка инструмента', success: 'Полезный результат', suggestion: 'Предложение'
+}));
+for (const [key, label] of feedbackStates) feedbackForm.elements.status.add(new Option(label, key));
+for (const [key, label] of feedbackCategories) feedbackForm.elements.category.add(new Option(label, key));
+feedbackForm.elements.project.onchange = () => feedbackForm.requestSubmit();
+$('#feedback-reset').onclick = () => {
+  feedbackForm.reset();
+  feedbackForm.requestSubmit();
+};
+
+const feedbackDate = new Intl.DateTimeFormat('ru-RU', {dateStyle: 'short', timeStyle: 'short'});
+const seenAt = ts => feedbackDate.format(new Date(ts));
+const priorityLabels = new Map([['high', 'Высокий'], ['medium', 'Средний'], ['low', 'Низкий']]);
+function feedbackStatus(status) {
+  return badge(feedbackStates.get(status) || status, status === 'regression' ? 'bad' : status === 'fixed' ? 'good' : '');
+}
+function feedbackDetails(issue) {
+  const info = el('div', 'feedback-info', text(`Проекты: ${issue.projects.join(', ')}`),
+    text(`Агенты: ${issue.agents.join(', ') || '—'}`), text(`Затронутые версии: ${issue.versions.join(', ') || '—'}`),
+    text(`Первое сообщение: ${seenAt(issue.first_seen)} · Последнее: ${seenAt(issue.last_seen)}`));
+  if (issue.expected) info.append(text(`Ожидалось: ${issue.expected}`));
+  if (issue.examples.length) {
+    const examples = el('div', 'list');
+    for (const entry of issue.examples) {
+      const meta = [seenAt(entry.ts), entry.project, entry.agent, entry.version, entry.task].filter(Boolean);
+      const example = el('div', '', row(el('small', '', meta.join(' · ')),
+        badge(entry.verified ? 'Проверено агентом' : 'Наблюдение')), el('div', '', entry.description));
+      if (entry.file) example.append(path(entry.file, entry.line));
+      if (entry.expected && entry.expected !== issue.expected) example.append(text(`Ожидалось: ${entry.expected}`));
+      if (entry.call_id) example.append(el('small', '', `Вызов: ${entry.call_id}`));
+      examples.append(example);
+    }
+    info.append(el('h3', '', 'Примеры сообщений'), examples);
+  }
+  info.append(el('h3', '', 'История проверок'));
+  if (!issue.history.length) info.append(text('Повторных проверок ещё не было.'));
+  for (const event of issue.history) {
+    const meta = [seenAt(event.ts), event.project, event.version].filter(Boolean);
+    info.append(row(el('small', '', meta.join(' · ')), feedbackStatus(event.status), event.reason));
+  }
+  return info;
+}
+function feedbackIssue(issue) {
+  const heading = el('summary', '', el('span', 'issue-description',
+    el('small', '', `${issue.id} · ${issue.tool} · ${feedbackCategories.get(issue.category) || issue.category}`),
+    el('strong', '', issue.description)),
+    el('span', '', `Отчётов: ${number(issue.count)}`), el('span', '', `Проектов: ${number(issue.projects.length)}`),
+    el('span', '', `Агентов: ${number(issue.agents.length)}`),
+    badge(`Приоритет: ${priorityLabels.get(issue.priority) || issue.priority}`, issue.priority === 'high' ? 'bad' : ''),
+    feedbackStatus(issue.status));
+  const item = el('details', 'issue', heading);
+  item.addEventListener('toggle', () => item.append(feedbackDetails(issue)), {once: true});
+  return item;
+}
+const taskOutcomes = new Map(Object.entries({
+  completed: 'Завершено', blocked: 'Заблокировано', partial: 'Частично выполнено', failed: 'Не выполнено',
+  cancelled: 'Отменено', abandoned: 'Прервано'
+}));
+function taskFeedbackItem(task) {
+  const meta = [seenAt(task.ts), task.project, task.agent, task.version].filter(Boolean);
+  const item = el('div', '', bar(el('h3', '', task.task),
+    row(badge(taskOutcomes.get(task.outcome) || task.outcome), badge(`Полезность: ${number(task.usefulness)} из 5`))),
+    el('small', '', meta.join(' · ')));
+  for (const [key, label] of [['helped_with', 'Чем помог Grafit'], ['problems', 'Проблемы'],
+    ['workarounds', 'Как решили'], ['suggestions', 'Предложения']]) {
+    if (task[key].length) item.append(el('strong', '', label), el('ul', '', ...task[key].map(value => el('li', '', value))));
+  }
+  return item;
+}
+function feedbackTasks({project, days, version, agent}) {
+  const list = el('div', 'list task-feedback');
+  const footer = row();
+  const panel = details('Отзывы по задачам', list, footer);
+  async function load(offset) {
+    footer.replaceChildren(loading());
+    try {
+      const page = await api('feedback', {view: 'tasks', project, days, version, agent, offset, limit: 5});
+      list.append(...page.items.map(taskFeedbackItem));
+      footer.replaceChildren(text(`Показано: ${number(list.childElementCount)} из ${number(page.total)}`));
+      if (page.next_offset != null) footer.append(button('Ещё отзывы', () => load(page.next_offset)));
+    } catch (error) {
+      footer.replaceChildren(note(error.message, 'error'), button('Повторить', () => load(offset)));
+    }
+  }
+  panel.addEventListener('toggle', () => load(0), {once: true});
+  return panel;
+}
+function renderFeedback(target, {summary, items, total, enabled, offset, signal_labels}, params) {
+  if (!enabled) target.append(note('Сбор обратной связи отключён.', 'warn'));
+  if (!offset) {
+    for (const key of ['agent', 'version']) {
+      const input = feedbackForm.elements[key];
+      if (!input.value) input.list.replaceChildren(...Object.keys(summary[`by_${key}`]).sort().map(name => new Option(name, name)));
+    }
+  }
+  target.append(el('div', 'metrics',
+    metric('Сообщений агентов', number(summary.reports)), metric('Уникальных замечаний', number(summary.issues)),
+    metric('Подтверждено', number(summary.confirmed)), metric('Исправлено', number(summary.fixed)),
+    metric('Регрессий', number(summary.regressions))));
+  const signals = Object.entries(summary.implicit);
+  const average = summary.average_usefulness == null ? 'нет оценок' : `${number(summary.average_usefulness)} из 5`;
+  const signalList = details(`Косвенные сигналы: ${number(signals.reduce((sum, [, count]) => sum + count, 0))}`,
+    text('Это наблюдения, а не оценки пользователей или подтверждённые ошибки.'));
+  for (const [signal, count] of signals) signalList.append(bar(signal_labels[signal], el('strong', '', number(count))));
+  const overview = card(bar(title('Итоги задач'), text(`Оценок: ${number(summary.tasks)}`),
+    text(`Средняя полезность: ${average}`)));
+  if (params.status || params.category) overview.append(el('small', '', 'Категория и статус применяются только к замечаниям.'));
+  if (summary.tasks) overview.append(feedbackTasks(params));
+  overview.append(signalList);
+  target.append(overview);
+  if (!items.length) {
+    target.append(note('Замечаний по выбранным фильтрам нет.'));
+    return;
+  }
+  target.append(card(bar(title('Замечания'), text(`${number(offset + 1)}–${number(offset + items.length)} из ${number(total)}`)),
+    el('div', 'issues', ...items.map(feedbackIssue))));
+}
+
 // A preview is valid only for the exact submitted choices. Input changes and project changes revoke it.
 const reports = {search: renderSearch, flow: renderFlow, dupes: renderDuplicates, review: renderReview,
-  health: renderHealth, quality: renderQuality};
+  health: renderHealth, quality: renderQuality, feedback: renderFeedback};
 const requests = new Map();
 function clearReport(id) {
   requests.get(id)?.abort();
@@ -655,7 +783,7 @@ async function submit(id, params) {
   const target = result(id);
   if (requests.get(id)?.applying) return;
   clearReport(id);
-  if (id !== 'model' && !params.project) return target.append(note('Сначала выберите проект.', 'warn'));
+  if (id !== 'model' && id !== 'feedback' && !params.project) return target.append(note('Сначала выберите проект.', 'warn'));
   const controller = new AbortController();
   controller.applying = params.apply;
   requests.set(id, controller);
@@ -676,7 +804,7 @@ async function submit(id, params) {
       for (const conflict of data.conflicts || []) target.append(note(conflict, 'warn'));
       refreshStatus();
     } else {
-      reports[id](target, data);
+      reports[id](target, data, params);
       if (data.next_offset != null || data.offset > 0) {
         const pager = row();
         const go = offset => {
@@ -717,6 +845,7 @@ for (const current of document.forms) {
     const body = new FormData(current);
     const fields = Object.fromEntries(body);
     for (const name of Object.keys(fields)) fields[name] = fields[name].trim();
+    if (id === 'feedback') return submit(id, {...fields, days: Number(fields.days)});
     if (Object.values(fields).includes('')) {
       result(id).replaceChildren(note('Заполните все поля.', 'warn'));
       return;
@@ -758,7 +887,18 @@ function changeProject() {
     }
   }
   highlightMap();
+  refreshDashboard();
+}
+function refreshDashboard() {
+  if (!statusData) return;
   if (active === 'quality') submit(active, {project: project.value});
+  if (active === 'feedback') {
+    const select = feedbackForm.elements.project;
+    if (select.options.length === 1) {
+      for (const {name} of statusData.projects) select.add(new Option(name, name));
+    }
+    feedbackForm.requestSubmit();
+  }
 }
 function selectProject(name) {
   if (project.disabled || name === project.value || !statusData?.projects.some(p => p.name === name)) return;
@@ -775,6 +915,8 @@ for (const link of links) {
 for (const icon of document.querySelectorAll('svg.icon')) icon.setAttribute('viewBox', '0 0 24 24');
 function navigate() {
   active = sections.find(s => `#${s.id}` === location.hash)?.id || 'map';
+  project.parentElement.hidden = active === 'feedback';
+  $('#feedback-scope').hidden = active !== 'feedback';
   for (const section of sections) section.hidden = section.id !== active;
   for (const link of links) {
     if (link.hash === `#${active}`) {
@@ -785,7 +927,7 @@ function navigate() {
   document.title = `${$(`#${active} h1`).textContent} · Grafit`;
   window.scrollTo(0, 0);
   if (active === 'map' && !graph) loadMap();
-  if (active === 'quality' && statusData) submit(active, {project: project.value});
+  refreshDashboard();
   const live = active === 'indexing' || active === 'resources';
   if (live || active === 'model') {
     if (statusData) setStatus(statusData);
@@ -797,7 +939,7 @@ function navigate() {
 $('#refresh').onclick = () => {
   refreshStatus();
   if (active === 'map') loadMap();
-  if (active === 'quality' && statusData) submit(active, {project: project.value});
+  refreshDashboard();
 };
 window.addEventListener('hashchange', navigate);
 document.addEventListener('visibilitychange', () => {

@@ -88,7 +88,7 @@ def _server(client, cfg, settings):
     # Workspace and agent scope tool calls, not the catalogue or grafit_status.
     # Never pass their values to the probe, or accept registry/endpoint overrides.
     if env.keys() - {'GRAFIT_TOOLS', 'GRAFIT_USAGE_LOG', 'GRAFIT_MCP_REFRESH', 'GRAFIT_THREADS',
-                     'GRAFIT_WORKSPACE', 'GRAFIT_AGENT_ID'} or not all(isinstance(v, str) for v in env.values()):
+                     'GRAFIT_WORKSPACE', 'GRAFIT_AGENT_ID', 'GRAFIT_FEEDBACK'} or not all(isinstance(v, str) for v in env.values()):
         return 'unsupported', ''
     return 'configured', spec
 
@@ -218,7 +218,7 @@ def role_access(root: Path, client=None, role=None, session=None, *, invocations
         if available_roles is not None:
             available_roles[key] = sorted(profiles)
         enabled = set(TOOLS)
-        if spec and spec.strip().lower() != 'all':
+        if spec:
             try:
                 from .mcp_server import tool_enabled
                 enabled = {n for n in TOOLS if tool_enabled(n, spec)}

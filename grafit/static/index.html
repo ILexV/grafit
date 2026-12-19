@@ -18,6 +18,7 @@
       <g id="i-review"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="M6 8v8m12 0v-6c0-3-1-4-4-4h-2m2.5-2.5L12 6l2.5 2.5"/></g>
       <g id="i-health"><path d="M2 12h5l3-8 4 16 3-8h5"/></g>
       <g id="i-quality"><path d="M3 4v16h18M8 15v-4m5 4V5m5 10V8"/></g>
+      <g id="i-feedback"><path d="M5 3h14a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H9l-6 4V5a2 2 0 0 1 2-2ZM7 8h10M7 13h6"/></g>
       <g id="i-indexing"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12c0 4 16 4 16 0V6M4 12c0 4 16 4 16 0"/></g>
       <g id="i-resources"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 2v3m6-3v3m-6 14v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 9h6v6H9z"/></g>
       <g id="i-model"><path d="m12 2 10 5.5L12 13 2 7.5 12 2zm-10 10 10 5.5L22 12M2 16.5 12 22l10-5.5"/></g>
@@ -42,6 +43,7 @@
       <a href="#review">Сравнение</a>
       <a href="#health">Качество графа</a>
       <a href="#quality">Качество Grafit</a>
+      <a href="#feedback">Обратная связь</a>
       <span>Управление</span>
       <a href="#indexing">Индексация</a>
       <a href="#resources">Ресурсы</a>
@@ -53,6 +55,7 @@
   <main>
     <header>
       <label class="project"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg>Проект<select id="project" disabled aria-label="Текущий проект"><option>Загрузка…</option></select></label>
+      <label class="project" id="feedback-scope" hidden><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg>Проект<select form="feedback-filters" name="project" aria-label="Проект для обратной связи"><option value="">Все проекты</option></select></label>
       <div class="row"><span id="connection" role="status">Подключение</span><button type="button" class="icon-button" id="refresh" title="Обновить данные" aria-label="Обновить данные"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button></div>
     </header>
     <div class="content">
@@ -126,6 +129,24 @@
       <section id="quality" hidden>
         <h1>Качество Grafit</h1>
         <p>Вызовы инструментов, оценки и доступность MCP для выбранного проекта. Обновите данные кнопкой вверху.</p>
+        <div class="result" aria-live="polite"></div>
+      </section>
+      <section id="feedback" hidden>
+        <h1>Обратная связь</h1>
+        <p>Замечания агентов и результаты повторных проверок. Выберите запись, чтобы увидеть примеры и историю.</p>
+        <form id="feedback-filters" class="card controls" autocomplete="off">
+          <label>Период<select name="days">
+            <option value="1">За сутки</option><option value="7" selected>За 7 дней</option>
+            <option value="30">За 30 дней</option><option value="90">За 90 дней</option><option value="0">За всё время</option>
+          </select></label>
+          <label>Агент<input name="agent" list="feedback-agents" placeholder="Все агенты" spellcheck="false"></label>
+          <datalist id="feedback-agents"></datalist>
+          <label>Версия Grafit<input name="version" list="feedback-versions" placeholder="Все версии" spellcheck="false"></label>
+          <datalist id="feedback-versions"></datalist>
+          <label>Категория<select name="category"><option value="">Все категории</option></select></label>
+          <label>Статус<select name="status"><option value="">Все статусы</option></select></label>
+          <div class="row"><button class="primary">Показать</button><button type="button" id="feedback-reset">Сбросить</button></div>
+        </form>
         <div class="result" aria-live="polite"></div>
       </section>
       <section id="indexing" hidden>

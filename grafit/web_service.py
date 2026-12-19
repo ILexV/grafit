@@ -78,6 +78,34 @@ def _quality_index(name, root):
     return {**index, 'availability': 'loaded'}
 
 
+_SIGNAL_LABELS = {
+    'reformulation': 'Переформулировка запроса', 'repeated_reformulation': 'Серия переформулировок',
+    'prod_to_all': 'Расширение поиска с основного кода на все файлы',
+    'empty_then_exact': 'Поиск по имени после пустой выдачи', 'repeated_pagination': 'Частые переходы по страницам',
+    'repeated_context': 'Повторный запрос контекста', 'slow': 'Медленный вызов',
+    'budget_exceeded': 'Превышен бюджет проверки', 'reuse': 'Новый вызов найденной функции',
+    'reuse_inferred': 'Возможное переиспользование кода',
+}
+_FEEDBACK_ERRORS = {
+    'file_missing': 'Файл не найден', 'graph_not_loaded': 'Граф не загружен',
+    'graph_unavailable': 'Граф недоступен', 'incompatible_vectors': 'Несовместимые векторы',
+    'embedding_failed': 'Ошибка векторизации', 'graph_query_failed': 'Ошибка запроса к графу',
+    'git_comparison_failed': 'Ошибка сравнения Git', 'project_scan_failed': 'Ошибка сканирования проекта',
+}
+
+
+def _signal_label(signal):
+    from . import telemetry
+    if signal.startswith('parser_partial_'):
+        ext = signal.removeprefix('parser_partial_')
+        return 'Неполный разбор: ' + ('другие файлы' if ext == 'other' else ext)
+    if signal.startswith(('error_', 'cross_project_error_')):
+        code = signal.partition('error_')[2]
+        prefix = 'В нескольких проектах: ' if signal.startswith('cross_project_') else ''
+        return prefix + telemetry._REASONS.get(code, _FEEDBACK_ERRORS.get(code, code))
+    return _SIGNAL_LABELS.get(signal, signal)
+
+
 class Workspace:
     def __init__(self, name, projects):
         if not isinstance(name, str) or not re.fullmatch(r'[\w.-]{1,80}', name):
@@ -182,6 +210,32 @@ class Workspace:
                 raise ValueError('Обнови предпросмотр перед применением')
             return run(True)
 
+    def _feedback(self, data):
+        from . import feedback
+        name = data.get('project', '')
+        if not isinstance(name, str) or (name and name not in self.roots) or 'projects' in data:
+            raise PermissionError
+        view = data.get('view', 'issues')
+        if view not in ('issues', 'tasks'):
+            raise ValueError('Неизвестный вид отчёта')
+        fields = ('agent', 'version') if view == 'tasks' else ('agent', 'version', 'category', 'status')
+        if data.keys() - {'project', 'days', 'offset', 'limit', 'view', *fields}:
+            raise ValueError('Неизвестный фильтр')
+        filters = {key: data[key] for key in fields if key in data}
+        days, offset, limit = data.get('days', 0), data.get('offset', 0), data.get('limit', 20)
+        if (not all(isinstance(v, str) for v in filters.values())
+                or not all(type(v) is int for v in (days, offset, limit))
+                or days < 0 or offset < 0 or not 1 <= limit <= 50):
+            raise ValueError('Некорректный фильтр или страница')
+        # An empty project means this workspace, never the whole machine's feedback store.
+        scope = [name] if name else list(self.roots)
+        if view == 'tasks':
+            return feedback.tasks(scope, days=days, offset=offset, limit=limit, **filters)
+        summary = feedback.summary(scope, days=days, **filters)
+        return {'enabled': feedback.enabled(), 'offset': offset, 'limit': limit, 'summary': summary,
+                'signal_labels': {key: _signal_label(key) for key in summary['implicit']},
+                **feedback.issues(scope, days=days, offset=offset, limit=limit, **filters)}
+
     def dispatch(self, method, route, data, role):
         self.validate()
         if method == 'GET':
@@ -201,9 +255,11 @@ class Workspace:
                 raise PermissionError
             return self.registry.upsert(data)
         elif method == 'POST':
-            if route in ('pause', 'model', 'configure', 'quality'):
+            if route in ('pause', 'model', 'configure', 'quality', 'feedback'):
                 if role != 'local':
                     raise PermissionError
+                if route == 'feedback':
+                    return self._feedback(data)
                 if route == 'quality':
                     from . import analytics, readiness
                     name = data.get('project')

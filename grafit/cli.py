@@ -520,10 +520,10 @@ def main():
 
     # Keep the stdio entry point independent of installer, GPU and HTTP dependencies.
     if sys.argv[1:] != ["mcp"]:
-        from . import (adapters, analytics, changes, doc_checks, hardware, installer,
+        from . import (adapters, analytics, changes, doc_checks, feedback_cli, hardware, installer,
                        interfaces, maintenance, pipeline, readiness, webapp)
         for module in (hardware, installer, maintenance, pipeline, webapp, inventory,
-                       adapters, analytics, changes, doc_checks, interfaces, readiness):
+                       adapters, analytics, changes, doc_checks, interfaces, readiness, feedback_cli):
             module.register(sub)
     args = ap.parse_args()
     try:
