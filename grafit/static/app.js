@@ -1,6 +1,31 @@
 'use strict';
 
 const $ = selector => document.querySelector(selector);
+const themeKey = 'grafit.theme';
+const systemDark = window.matchMedia('(prefers-color-scheme: dark)');
+const themePicker = $('.theme');
+
+function applyTheme(value) {
+  const mode = value === 'light' || value === 'dark' ? value : 'auto';
+  themePicker.querySelector(`[value="${mode}"]`).checked = true;
+  document.documentElement.dataset.theme = mode === 'auto' ? (systemDark.matches ? 'dark' : 'light') : mode;
+}
+
+let savedTheme;
+try { savedTheme = localStorage.getItem(themeKey); } catch { /* Storage may be disabled. */ }
+applyTheme(savedTheme);
+themePicker.onchange = event => {
+  const mode = event.target.value;
+  applyTheme(mode);
+  try { localStorage.setItem(themeKey, mode); } catch { /* Keep the selection for this page. */ }
+};
+systemDark.addEventListener('change', () => {
+  if (themePicker.querySelector('[value="auto"]').checked) applyTheme('auto');
+});
+window.addEventListener('storage', event => {
+  if (event.key === themeKey || event.key === null) applyTheme(event.newValue);
+});
+
 const project = $('#project');
 const sections = Array.from(document.querySelectorAll('section'));
 const result = id => $(`#${id} .result`);

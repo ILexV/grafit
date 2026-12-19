@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
   <title>Grafit — рабочее пространство</title>
   <link rel="stylesheet" href="/style.css">
-  <script defer src="/app.js"></script>
+  <script defer blocking="render" src="/app.js"></script>
 </head>
 <body>
   <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -56,7 +56,24 @@
     <header>
       <label class="project"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg>Проект<select id="project" disabled aria-label="Текущий проект"><option>Загрузка…</option></select></label>
       <label class="project" id="feedback-scope" hidden><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg>Проект<select form="feedback-filters" name="project" aria-label="Проект для обратной связи"><option value="">Все проекты</option></select></label>
-      <div class="row"><span id="connection" role="status">Подключение</span><button type="button" class="icon-button" id="refresh" title="Обновить данные" aria-label="Обновить данные"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button></div>
+      <div class="row header-tools">
+        <span id="connection" role="status">Подключение</span>
+        <button type="button" class="icon-button" id="refresh" title="Обновить данные" aria-label="Обновить данные"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button>
+        <div class="theme" role="radiogroup" aria-label="Тема оформления">
+          <label title="Как в системе">
+            <input type="radio" name="theme" value="auto" aria-label="Как в системе" checked>
+            <svg class="icon" aria-hidden="true"><rect x="2" y="3.5" width="20" height="14" rx="2"/><path d="M12 18v3m-4 0h8"/></svg>
+          </label>
+          <label title="Светлая тема">
+            <input type="radio" name="theme" value="light" aria-label="Светлая тема">
+            <svg class="icon" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+          </label>
+          <label title="Ночная тема">
+            <input type="radio" name="theme" value="dark" aria-label="Ночная тема">
+            <svg class="icon" aria-hidden="true"><path d="M20.8 14.1A9 9 0 0 1 9.9 3.2a9 9 0 1 0 10.9 10.9Z"/></svg>
+          </label>
+        </div>
+      </div>
     </header>
     <div class="content">
       <noscript>Для работы Grafit нужен JavaScript.</noscript>
@@ -72,9 +89,9 @@
             </div></div>
             <svg id="network" role="group" aria-label="Направленные связи между проектами">
               <defs>
-                <marker id="arrow-other" viewBox="0 0 10 10" markerWidth="6" markerHeight="6" refX="9" refY="5" orient="auto"><path fill="#9aaabe" d="M0 0 10 5 0 10z"/></marker>
-                <marker id="arrow-incoming" viewBox="0 0 10 10" markerWidth="6" markerHeight="6" refX="9" refY="5" orient="auto"><path fill="#089784" d="M0 0 10 5 0 10z"/></marker>
-                <marker id="arrow-outgoing" viewBox="0 0 10 10" markerWidth="6" markerHeight="6" refX="9" refY="5" orient="auto"><path fill="#6757d5" d="M0 0 10 5 0 10z"/></marker>
+                <marker id="arrow-other" viewBox="0 0 10 10" markerWidth="6" markerHeight="6" refX="9" refY="5" orient="auto"><path d="M0 0 10 5 0 10z"/></marker>
+                <marker id="arrow-incoming" viewBox="0 0 10 10" markerWidth="6" markerHeight="6" refX="9" refY="5" orient="auto"><path d="M0 0 10 5 0 10z"/></marker>
+                <marker id="arrow-outgoing" viewBox="0 0 10 10" markerWidth="6" markerHeight="6" refX="9" refY="5" orient="auto"><path d="M0 0 10 5 0 10z"/></marker>
               </defs>
               <g id="links"></g><g id="nodes"></g>
             </svg>
