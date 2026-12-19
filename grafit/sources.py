@@ -10,10 +10,10 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from . import common
+from . import common, extractors
 
 # Сменить при изменении схемы графа/обогащения, даже если сам graph.json прежний.
-INDEX_VERSION = 3
+INDEX_VERSION = 4
 
 
 def manifest_path(name: str) -> Path:
@@ -31,6 +31,15 @@ def git_paths(root: Path, *args: str) -> list[str]:
             except UnicodeDecodeError:
                 continue  # graphify тоже пропускает такие файлы
     return paths
+
+
+def indexed(rel: str, patterns: list[str]) -> bool:
+    """Документация участвует в снимке, но не в оценке отставания по коду."""
+    if rel.startswith('graphify-out/') or 'node_modules' in rel.split('/'):
+        return False
+    if extractors.language(rel) == 'Markdown':
+        return not common.is_sensitive(rel) and not common.node_ignored('.', rel, patterns)
+    return common.is_graph_code(rel, patterns)
 
 
 def _paths(root: Path, git: bool):
@@ -119,14 +128,14 @@ def capture(name: str, root: Path, patterns: list[str], *, meta: dict | None = N
         if changed is None:
             raise RuntimeError("не удалось определить незакоммиченные файлы для снимка")
         # Включая удалённые: их восстановление может оставить git diff совершенно пустым.
-        dirty = [p for p in changed if common.is_graph_code(p, patterns)]
+        dirty = [p for p in changed if indexed(p, patterns)]
     if meta is None:
         meta = common.load_meta().get(name, {})
     previous = manifest(name, meta) or {}
     old = previous.get("files", {})
     files = {}
     for rel in _paths(root, bool(git) or (root / ".git").exists()):
-        if common.is_graph_code(rel, patterns):
+        if indexed(rel, patterns):
             entry = _entry(root, rel, old)
             if entry:
                 files[rel] = entry
@@ -144,9 +153,12 @@ def delta(root: Path, patterns: list[str], baseline: dict, changed: list[str] | 
         candidates.update(baseline["dirty"])
     diff = {}
     for rel in candidates:
-        if common.is_graph_code(rel, patterns):
+        if indexed(rel, patterns):
             entry = _entry(root, rel, old)
             before = old.get(rel)
             if (entry and entry[0]) != (before and before[0]):
                 diff[rel] = entry
-    return {"code_changed": sorted(diff), "change_sha": _digest(diff)}
+    code, docs = [], []
+    for rel in sorted(diff):
+        (docs if extractors.language(rel) == 'Markdown' else code).append(rel)
+    return {"code_changed": code, "docs_changed": docs, "change_sha": _digest(diff)}

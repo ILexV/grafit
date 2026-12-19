@@ -27,7 +27,10 @@ def git(root: Path, *args: str, data: bytes = b"") -> bytes:
         result = subprocess.run(["git", "--no-pager", "--no-optional-locks", "--literal-pathspecs",
                                  "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
                                  "-C", str(root), *args], check=True, timeout=15, input=data,
-                                env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
+                                env={**{k: v for k, v in os.environ.items() if k not in
+                                        ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                                         "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX")},
+                                     "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         raise GitError from None
@@ -67,7 +70,16 @@ def compare(root: Path, base: str, mode: str, head: str) -> Comparison:
         raise ValueError("mode: worktree, staged, commit, range или branch")
     if head and mode in ("worktree", "staged"):
         raise ValueError("В этом режиме укажи только base")
-    left = _commit(root, base)
+    try:
+        left = _commit(root, base)
+    except GitError:
+        if base != "HEAD" or mode not in ("worktree", "staged"):
+            raise
+        # First review in an unborn branch: compare with Git's empty tree, not another ref.
+        ref = git(root, "symbolic-ref", "-q", "HEAD").strip().decode("utf-8")
+        if not ref.startswith("refs/heads/") or git(root, "for-each-ref", "--count=1", ref):
+            raise
+        left = git(root, "hash-object", "-t", "tree", "--stdin").strip().decode("ascii")
     right = ""
     if mode == "commit":
         right = _commit(root, head) if head else left

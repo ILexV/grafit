@@ -106,14 +106,15 @@ class BatchTuner:
     """Подбор на реальных запросах без второго экземпляра модели или тестового трафика."""
 
     def __init__(self, threads, gpu, batch_size, ram_mb, vram_mb):
-        self.fixed = bool(batch_size)
-        self.limit = batch_size or (128 if gpu else min(64, 8 * threads))
+        self.limit = min(32, batch_size or (32 if gpu else 8 * threads))
         # До измерений избегаем больших скачков под низким лимитом памяти.
-        if not self.fixed:
+        if not batch_size:
             for budget in (ram_mb, vram_mb if gpu else 0):
                 if budget:
                     self.limit = min(self.limit, max(1, budget // 128))
-        self.initial = min(self.limit, 32 if gpu else max(4, 2 * threads))
+        # Квант нельзя прервать внутри ONNX. До первых измерений ограничиваем
+        # его и для явного batch_size: это верхняя граница, не требование заполнить.
+        self.initial = min(self.limit, 8 if gpu else max(4, min(8, 2 * threads)))
         self.sizes = {}
         self.rates = {}
 
@@ -121,14 +122,15 @@ class BatchTuner:
         return self.sizes.get(bucket, self.initial)
 
     def record(self, bucket, count, seconds):
-        if self.fixed or count != self.size(bucket) or seconds <= 0:
+        if seconds <= 0:
             return
-        # Сравниваем только полные пакеты сходной длины; редкие поисковые запросы
-        # и неполные хвосты индексации не должны уменьшать размер следующего пакета.
+        # Цель — около 250 мс на квант. Медленный неполный пакет тоже может
+        # уменьшить квант; растим его только по полным пакетам той же длины.
         rate = count / seconds
-        previous = self.rates.get(bucket)
-        if seconds > 1.0 or (previous and rate < previous * .9):
+        if seconds > .25:
             self.sizes[bucket] = max(1, count // 2)
-        elif seconds < .5 and (not previous or rate > previous * 1.05):
+        elif count != self.size(bucket):
+            return
+        elif seconds < .125 and rate > self.rates.get(bucket, 0) * 1.05:
             self.sizes[bucket] = min(self.limit, count * 2)
         self.rates[bucket] = rate

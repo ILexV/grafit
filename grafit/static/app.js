@@ -508,8 +508,128 @@ function renderHealth(target, data) {
   if (relations.childElementCount) target.append(card(title('Типы связей'), relations));
 }
 
+function reportTable(headers, rows) {
+  const head = el('tr', '', ...headers.map(label => el('th', '', label)));
+  const body = el('tbody');
+  for (const cells of rows) body.append(el('tr', '', ...cells.map(value => el('td', '', value))));
+  return el('div', 'report-table', el('table', '', el('thead', '', head), body));
+}
+function qualityIndex(index) {
+  const {availability, coverage, code_files, docs_files, stale, state} = index;
+  const panel = card(bar(title('Состояние индекса'), button('Проверить граф', () => {
+    location.hash = 'health';
+    form('health').requestSubmit();
+  })));
+  if (availability !== 'loaded') {
+    panel.append(note(availability === 'missing' ? 'Граф не загружен в базу.' :
+      'Не удалось прочитать граф. Покрытие файлов недоступно.', 'warn'));
+  } else {
+    const known = state !== 'unknown' && (code_files !== null || state === 'fresh');
+    const label = stale ? 'Нужно обновить' : known ? 'Индекс актуален' : 'Свежесть неизвестна';
+    const summary = row(badge(label, stale ? 'bad' : known ? 'good' : ''));
+    if (index.behind) {
+      const drift = index.code_behind === null ? '' :
+        ` (код: ${number(index.code_behind)}, документы: ${number(index.docs_behind)})`;
+      summary.append(text(`Коммитов после сборки: ${number(index.behind)}${drift}`));
+    }
+    if (code_files || docs_files) summary.append(text(`Изменено файлов: код — ${number(code_files)}, документы — ${number(docs_files)}`));
+    if (state === 'diverged') summary.append(text('История Git разошлась'));
+    if (index.reason === 'missing_manifest') summary.append(text('Недоступен снимок файлов'));
+    panel.append(summary);
+    if (coverage?.expected) {
+      panel.append(bar(el('strong', '', `Покрытие файлов · ${percent(coverage.percent)}`),
+        `${number(coverage.indexed)} из ${number(coverage.expected)}`),
+        meter(coverage.percent, 'Покрытие файлов'), el('small', '', coverage.scope));
+    } else panel.append(text(coverage ? 'Нет файлов для оценки покрытия.' : 'Не удалось проверить покрытие файлов.'));
+  }
+  if (index.built_at) panel.append(text([
+    `Последняя сборка: ${index.built_at.replace('T', ' ')}`, index.short, index.model,
+    `Узлов: ${number(index.nodes)}`, `Связей: ${number(index.edges)}`
+  ].filter(Boolean).join(' · ')));
+  return panel;
+}
+function qualityRoles(roles) {
+  const labels = new Map(Object.entries({
+    configured: 'Настроен', missing: 'Не найден', denied: 'Запрещён', unsupported: 'Не поддерживается',
+    allowed: 'Разрешён', partial: 'Частично', verified: 'Есть доступ', unverified: 'Нет проверки'
+  }));
+  const clients = new Map([['claude', 'Claude Code'], ['omp', 'OMP'], ['opencode', 'OpenCode']]);
+  const panel = card(bar(title('Доступность MCP по ролям'), button('Настроить клиент', () => { location.hash = 'configure'; })),
+    text('Настройки не подтверждают доступ в запущенном агенте. Данные сессии действуют один час.'));
+  if (!roles.length) panel.append(note('В проекте не найдены роли для проверки.'));
+  const groups = new Map();
+  for (const item of roles) {
+    if (!groups.has(item.client)) groups.set(item.client, []);
+    groups.get(item.client).push(item);
+  }
+  for (const [client, entries] of groups) {
+    const verified = entries.filter(item => item.runtime === 'verified').length;
+    const rows = entries.map(({role, config, access, runtime, available, total}) => [
+      path(role), labels.get(config) || config, labels.get(access) || access,
+      badge(labels.get(runtime) || runtime, runtime === 'verified' ? 'good' : runtime === 'unverified' ? '' : 'bad'),
+      runtime === 'unverified' ? '—' : `${number(available)} / ${number(total)}`
+    ]);
+    const group = details(`${clients.get(client) || client} · доступ подтверждён для ${verified} из ${entries.length} ролей`,
+      reportTable(['Роль', 'Настройки', 'Права', 'Сессия', 'Подтверждено инструментов'], rows));
+    group.open = !panel.querySelector('details');
+    panel.append(group);
+  }
+  panel.append(details('Как проверить сессию', text('Передайте отчёт о доступных инструментах из проверяемой сессии. Пример для Claude Code:'),
+    el('pre', '', 'grafit readiness --client claude --role dev --session ID --evidence session.json')));
+  return panel;
+}
+function renderQuality(target, {metrics, index, roles}) {
+  const {explicit, implicit, duplicates} = metrics.usefulness;
+  const rated = (label, stats, positive) => metric(label, stats.rated ? percent(100 * stats.share) : 'Нет оценок',
+    null, stats.rated ? `${number(positive)} из ${number(stats.rated)} оценок` : 'Только явные оценки');
+  const timings = Object.entries(metrics.latency).sort(([, a], [, b]) => b.p95_ms - a.p95_ms);
+  const worst = timings.find(([, stats]) => stats.samples);
+  const ms = n => Number.isFinite(n) ? `${number(n)} мс` : '—';
+  target.append(el('div', 'metrics',
+    metric('Ошибки', number(metrics.errors), null, `Вызовов: ${number(metrics.calls)}`),
+    metric('Максимальный p95', worst ? ms(worst[1].p95_ms) : 'Нет замеров', null, worst?.[0]),
+    rated('Полезность поиска', explicit, explicit.useful),
+    rated('Ложные дубли', duplicates, duplicates.false_positives)));
+  target.append(el('small', '', `Вызовы проекта за последние ${number(metrics.window_bytes / 1048576)} МиБ журнала. Оценки — за всё время.`));
+  if (!metrics.logging) target.append(note('Запись статистики отключена. Данные могут быть неполными.', 'warn'));
+  else if (!metrics.calls) target.append(note('В локальном журнале нет вызовов для выбранного проекта.'));
+  target.append(qualityIndex(index), qualityRoles(roles));
+  const errors = [];
+  for (const [tool, codes] of Object.entries(metrics.errors_by_tool)) {
+    for (const [code, count] of Object.entries(codes)) {
+      errors.push([path(tool), code, metrics.error_reasons[code], number(count)]);
+    }
+  }
+  if (errors.length) target.append(card(title('Причины ошибок'), reportTable(['Инструмент', 'Код', 'Причина', 'Ошибок'], errors)));
+  if (metrics.degraded) target.append(note(`Вызовов с ограниченным результатом: ${number(metrics.degraded)}`, 'warn'));
+  if (timings.length) {
+    const phases = new Map([['queue', 'Очередь'], ['embed', 'Эмбеддинг'], ['db', 'FalkorDB'], ['ranking', 'Ранжирование']]);
+    const rows = timings.map(([tool, stats]) => {
+      const parts = [];
+      for (const [key, phase] of Object.entries(stats.phases || {})) {
+        if (phase.samples) parts.push(text(`${phases.get(key) || key}: ${ms(phase.p95_ms)} (${number(phase.samples)})`));
+      }
+      return [parts.length ? details(tool, el('small', '', 'p95 по этапам (замеров)'), ...parts) : path(tool),
+        number(stats.samples), ms(stats.p50_ms), ms(stats.p95_ms), ms(stats.max_ms)];
+    });
+    const panel = card(title('Задержки'), text('p95 — время, за которое завершились 95 % вызовов инструмента.'),
+      reportTable(['Инструмент', 'Замеров', 'Медиана', 'p95', 'Максимум'], rows));
+    for (const signal of metrics.degradation) {
+      panel.append(note(`${signal.tool} · рост ${signal.metric.replace('_ms', '')}: ${ms(signal.previous)} → ${ms(signal.current)}`, 'warn'));
+    }
+    target.append(panel);
+  }
+  target.append(card(title('Использование результатов поиска'),
+    row(text(`Подтверждено повторных использований: ${number(explicit.reused)}`), text(`Отклонено: ${number(explicit.rejected)}`)),
+    text('Косвенные признаки ниже не заменяют явную оценку.'),
+    row(text(`Поисков с метаданными: ${number(implicit.searches)}`), text(`Пустых: ${number(implicit.empty)}`),
+      text(`Возможных переформулировок: ${number(implicit.possible_reformulations)}`),
+      text(`Возможных повторных использований: ${number(implicit.reuse)}`))));
+}
+
 // A preview is valid only for the exact submitted choices. Input changes and project changes revoke it.
-const reports = {search: renderSearch, flow: renderFlow, dupes: renderDuplicates, review: renderReview, health: renderHealth};
+const reports = {search: renderSearch, flow: renderFlow, dupes: renderDuplicates, review: renderReview,
+  health: renderHealth, quality: renderQuality};
 const requests = new Map();
 function clearReport(id) {
   requests.get(id)?.abort();
@@ -518,11 +638,17 @@ function clearReport(id) {
 }
 function preview(target, id, data, params) {
   const content = id === 'configure' ? data.preview : data.message;
-  const item = card(title(id === 'configure' ? `Изменения в проекте ${params.project}` : params.model),
-    el('small', '', 'Предпросмотр действителен 5 минут.'));
+  const item = card(title(id === 'configure' ? `Изменения в проекте ${params.project}` : params.model));
+  if (data.blocked) {
+    const tasks = data.active_tasks?.length ? ` Активные задачи: ${data.active_tasks.join(', ')}.` : '';
+    item.append(note((data.deferred ? 'Изменения отложены.' : 'Применение заблокировано. Повторите предпросмотр позже.') + tasks, 'warn'));
+  }
   if (content) item.append(id === 'configure' ? el('pre', '', content) : text(content));
-  if (data.changed === false || !content) item.append(text('Нет изменений для применения.'));
-  else item.append(button('Применить', () => submit(id, {...params, apply: true}), 'primary'));
+  if (!data.blocked) {
+    if (data.changed === false || !content) item.append(text('Нет изменений для применения.'));
+    else item.append(el('small', '', 'Предпросмотр действителен 5 минут.'),
+      button('Применить', () => submit(id, {...params, apply: true}), 'primary'));
+  }
   target.append(item);
 }
 async function submit(id, params) {
@@ -542,14 +668,14 @@ async function submit(id, params) {
     const data = await api(id, params, controller.signal);
     if (controller.signal.aborted) return;
     target.replaceChildren();
-    if (params.apply) {
+    if (params.apply === false || data.blocked) preview(target, id, data, params);
+    else if (params.apply) {
       const message = id === 'model' ? `Выбор сохранён. ${data.message}` :
         (data.changed ? `Записано: ${data.files.join(', ')}` : 'Файлы не изменены.');
       target.append(note(message, 'success'));
       for (const conflict of data.conflicts || []) target.append(note(conflict, 'warn'));
       refreshStatus();
-    } else if (params.apply === false) preview(target, id, data, params);
-    else {
+    } else {
       reports[id](target, data);
       if (data.next_offset != null || data.offset > 0) {
         const pager = row();
@@ -572,14 +698,20 @@ async function submit(id, params) {
   } finally {
     if (params.apply) {
       for (const control of form(id).elements) control.disabled = false;
-      if (id === 'configure') project.disabled = !project.value;
+      if (id === 'configure') {
+        project.disabled = !project.value;
+        form(id).elements.placement.disabled = !form(id).elements.instructions.checked;
+      }
     }
     if (requests.get(id) === controller) requests.delete(id);
   }
 }
 for (const current of document.forms) {
   const id = current.closest('section').id;
-  current.oninput = () => clearReport(id);
+  current.oninput = () => {
+    clearReport(id);
+    if (id === 'configure') current.elements.placement.disabled = !current.elements.instructions.checked;
+  };
   current.onsubmit = event => {
     event.preventDefault();
     const body = new FormData(current);
@@ -601,7 +733,11 @@ for (const current of document.forms) {
     if (id === 'dupes') fields.threshold = Number(fields.threshold);
     if (id === 'search') fields.k = 8;
     if (['dupes', 'search', 'review'].includes(id)) fields.offset = 0;
-    if (id === 'configure') fields.instructions = current.elements.instructions.checked;
+    if (id === 'configure') {
+      fields.instructions = current.elements.instructions.checked;
+      if (fields.instructions && fields.placement !== 'keep') fields.include = fields.placement === 'include';
+      delete fields.placement;
+    }
     if (id === 'configure' || id === 'model') fields.apply = false;
     submit(id, fields);
   };
@@ -622,6 +758,7 @@ function changeProject() {
     }
   }
   highlightMap();
+  if (active === 'quality') submit(active, {project: project.value});
 }
 function selectProject(name) {
   if (project.disabled || name === project.value || !statusData?.projects.some(p => p.name === name)) return;
@@ -648,6 +785,7 @@ function navigate() {
   document.title = `${$(`#${active} h1`).textContent} · Grafit`;
   window.scrollTo(0, 0);
   if (active === 'map' && !graph) loadMap();
+  if (active === 'quality' && statusData) submit(active, {project: project.value});
   const live = active === 'indexing' || active === 'resources';
   if (live || active === 'model') {
     if (statusData) setStatus(statusData);
@@ -659,6 +797,7 @@ function navigate() {
 $('#refresh').onclick = () => {
   refreshStatus();
   if (active === 'map') loadMap();
+  if (active === 'quality' && statusData) submit(active, {project: project.value});
 };
 window.addEventListener('hashchange', navigate);
 document.addEventListener('visibilitychange', () => {

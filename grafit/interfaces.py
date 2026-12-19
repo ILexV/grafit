@@ -1,0 +1,310 @@
+"""Static interface evidence. Never execute delivery scripts or return config values."""
+from __future__ import annotations
+
+from collections import defaultdict
+from hashlib import blake2b
+import json
+import os
+from pathlib import Path
+import re
+
+from . import common, contracts as c
+
+
+_KEY = r'[A-Za-z_][\w.-]*(?::[\w.-]+)*'
+_ASSIGN = re.compile(rf'''^\s*(?:-\s*|export\s+)?["']?({_KEY})["']?\s*(?:=|:(?=\s|$)|$)''')
+_VAR = re.compile(r'\$\{?([A-Za-z_]\w*)')
+_FUNC = re.compile(r'^\s*(?:function\s+([\w-]+)(?:\s*\(\s*\))?|([\w-]+)\s*\(\s*\))\s*\{')
+_DELIVERY = re.compile(r'install|deploy|staging|provision|setup|delivery|bootstrap|stand', re.I)
+
+
+_LOCAL = {c._host(name) for name in ('localhost', '127.0.0.1', '[::1]')}
+_ANY = {c._host(name) for name in ('+', '*', '0.0.0.0')}
+
+
+def _compose_ports(text, loc, ports):
+    # Only a service identified by the selected project name. Short syntax
+    # publishes HOST:CONTAINER; service DNS clients use CONTAINER instead.
+    services = service = block = None
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.partition('#')[0].strip()
+        if not line:
+            continue
+        indent = len(raw) - len(raw.lstrip())
+        if services is not None and indent <= services:
+            services = service = block = None
+        if line == 'services:':
+            services = indent
+            continue
+        if services is None:
+            continue
+        if service is not None and indent <= service:
+            service = block = None
+        if line.casefold() == loc.project.casefold() + ':':
+            service = indent
+            continue
+        if service is None:
+            continue
+        if block is not None and indent <= block and not line.startswith('-'):
+            block = None
+        if line.startswith(('ports:', 'expose:')):
+            block = indent
+            line = line.partition(':')[2].strip().strip('[]')
+        if block is None:
+            continue
+        for item in line.split(','):
+            match = re.fullmatch(r'(?:(?:(?:127\.0\.0\.1|0\.0\.0\.0):)?(\d{1,5}):)?(\d{1,5})(?:/tcp)?',
+                                 item.lstrip('- ').strip("\"' "))
+            if match and all(0 < int(n) <= 65535 for n in match.groups() if n):
+                address = loc._replace(line=number)
+                ports[loc.project, c._host(loc.project)][int(match[2])] = address
+                if match[1]:
+                    for host in _LOCAL:
+                        ports[loc.project, host][int(match[1])] = address
+
+
+def _authority_issue(site, matches, ports):
+    if not site.authority:
+        return None
+    host, port = site.authority
+    bindings = {loc.project: ports.get((loc.project, host)) for _, loc in matches}
+    if host not in _LOCAL and not any(bindings.values()):
+        other = [options[port]._asdict() for (project, name), options in ports.items()
+                 if name == host and port in options and project not in bindings]
+        if other and all((project, c._host(project)) in ports for project in bindings):
+            return {'kind': 'http_authority_mismatch', 'port': port, 'bindings': other[:8],
+                    'providers': sorted(bindings)[:8]}
+    if any(not options or port in options for options in bindings.values()):
+        return None
+    expected = [dict(loc._asdict(), port=p) for _, options in sorted(bindings.items())
+                for p, loc in sorted(options.items())]
+    return {'kind': 'http_port_mismatch', 'port': port, 'bindings': expected[:8]}
+
+
+def _http(indexes, ports):
+    for index in indexes:
+        for binding, loc in index.targets.get(('binding', '', ''), ()):
+            host, port = binding.authority
+            hosts = _LOCAL if host in _LOCAL or host in _ANY else {host}
+            for h in hosts:
+                ports[index.project, h].setdefault(port, loc)
+    verbs = {method for index in indexes for method, _ in index.routes}
+    for index in indexes:
+        for site, loc in sorted(index.sources, key=lambda item: item[1]):
+            if site.role != 'call':
+                continue
+            matches = c._candidates(indexes, site)[1]
+            if matches:
+                if issue := _authority_issue(site, matches, ports):
+                    yield dict(issue, source=loc._asdict(), method=site.method, path=site.name)
+                continue
+            alternatives = [dict(target._asdict(), method=verb, path=route.name)
+                            for verb in sorted(verbs - {site.method})
+                            for route, target in c._candidates(indexes, site._replace(method=verb))[1]]
+            yield {'kind': 'http_method_mismatch' if alternatives else 'http_missing_provider',
+                   'source': loc._asdict(), 'method': site.method, 'path': site.name,
+                   'providers': sorted(alternatives, key=lambda r: (r['project'], r['file'], r['line']))[:8]}
+
+
+def _settings(text):
+    # Strip JSONC comments, keeping quoted strings intact. Only leaf names escape.
+    text = re.sub(r'"(?:[^"\\]|\\.)*"|//[^\n]*|/\*[\s\S]*?\*/',
+                  lambda m: m[0] if m[0].startswith('"') else ' ', text)
+    text = re.sub(r'"(?:[^"\\]|\\.)*"|,(?=\s*[}\]])',
+                  lambda m: m[0] if m[0].startswith('"') else '', text)
+    pending = [('', json.loads(text.lstrip('\ufeff')))]
+    keys = set()
+    while pending:
+        prefix, node = pending.pop()
+        if isinstance(node, (dict, list)):
+            for name, child in (node.items() if isinstance(node, dict) else enumerate(node)):
+                if re.fullmatch(r'[\w.:-]+', str(name)):
+                    pending.append((f'{prefix}:{name}' if prefix else str(name), child))
+        elif prefix:
+            keys.add(prefix)
+    return keys
+
+
+def _names(text, layer):
+    keys, aliases = set(), {}
+    environment = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        if layer == 'compose':
+            indent = len(raw) - len(raw.lstrip())
+            if environment is not None and indent <= environment:
+                environment = None
+            if line.startswith('environment:'):
+                environment = indent
+                line = line.partition(':')[2].strip().strip('{}[]')
+            if environment is None:
+                continue
+        if layer == 'script':
+            keys.update(_VAR.findall(line))
+            check = re.match(r'''(?:require|check|validate|ensure|assert)[\w-]*\s+["']?([A-Za-z_]\w*)''', line)
+            if check:
+                keys.add(check[1])
+        for item in line.split(',') if layer == 'compose' else (line,):
+            if m := _ASSIGN.match(item):
+                keys.add(m[1])
+                if layer == 'compose' and (v := _VAR.search(item, m.end())):
+                    aliases[v[1].casefold()] = m[1]
+    return keys, aliases
+
+
+def _scripts(text, location, copies):
+    # Compare executable lines, retaining only digests and source locations.
+    lines = text.splitlines()
+    body = []
+    function = None
+    for i, raw in enumerate(lines, 1):
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        if m := _FUNC.match(line):
+            function = (m[1] or m[2], len(body))
+        body.append((i, blake2b(line.encode(), digest_size=16).digest()))
+        if function and re.search(r'(?:^|;)\s*}\s*;?\s*(?:#.*)?$', line):
+            name, start = function
+            copies['function', name].append((location._replace(line=body[start][0]), body[start:]))
+            function = None
+    if body:
+        copies['script', Path(location.file).name].append((location, body))
+
+
+def _drift(copies):
+    for (kind, name), versions in sorted(copies.items()):
+        versions.sort(key=lambda item: item[0])
+        source, left = versions[0]
+        for target, right in versions[1:]:
+            if source.project == target.project:
+                continue
+            i = next((i for i, (a, b) in enumerate(zip(left, right)) if a[1] != b[1]), min(len(left), len(right)))
+            if i == len(left) == len(right):
+                continue
+            yield {'kind': f'bash_{kind}_drift', 'name': name,
+                   'source': source._replace(line=left[min(i, len(left)-1)][0])._asdict(),
+                   'target': target._replace(line=right[min(i, len(right)-1)][0])._asdict()}
+
+
+def _canonical(key):
+    return key.replace('__', ':').casefold()
+
+
+def _config(files, aliases):
+    # Prefer a project's own settings; deployment-only repositories can carry
+    # compose/templates for a service in another selected tree.
+    settings = [(loc, keys) for loc, (layer, keys) in files.items() if layer == 'settings']
+    for target, (layer, keys) in sorted(files.items()):
+        if layer == 'settings':
+            continue
+        present = {_canonical(aliases.get((target.project, key.casefold()), key))
+                   if layer != 'compose' else _canonical(key) for key in keys}
+        sections = {k.partition(':')[0] for k in present if ':' in k}
+        expected = {}
+        local = [(loc, names) for loc, names in settings if loc.project == target.project]
+        for source, names in sorted(local or settings):
+            for key in sorted(names):
+                canonical = _canonical(key)
+                if canonical.startswith('integration:') or canonical.partition(':')[0] in sections or canonical in present:
+                    expected.setdefault(canonical, (source, key))
+        for canonical, (source, key) in expected.items():
+            if canonical not in present:
+                yield {'kind': 'config_missing_key', 'key': key, 'layer': layer,
+                       'source': source._asdict(), 'target': target._asdict()}
+        for key in sorted(keys):
+            canonical = _canonical(aliases.get((target.project, key.casefold()), key) if layer != 'compose' else key)
+            if layer != 'script' and canonical.startswith('integration:') and canonical not in expected and settings:
+                yield {'kind': 'config_unknown_key', 'key': key, 'layer': layer, 'source': target._asdict()}
+
+
+def _delivery(root, index, files, aliases, copies, ports):
+    scan = c._Index(index.project)
+    scan.patterns = index.patterns
+
+    def visit(rel, parent, entry):
+        name = entry.name.lower()
+        if re.fullmatch(r'appsettings(?:\.[\w-]+)*\.json', name):
+            layer = 'settings'
+        elif re.fullmatch(r'(?:docker-)?compose[\w.-]*\.ya?ml', name):
+            layer = 'compose'
+        elif name.endswith(('.sh', '.bash')):
+            layer = 'script'
+        elif name.endswith('.example'):
+            layer = 'example'
+        else:
+            return
+        st = entry.stat(follow_symlinks=False)
+        scan.watch[root / rel] = c._signature(st)
+        text = c._read(root, rel, parent, entry.name, st)
+        if text is None:
+            scan.partial = True
+            return
+        loc = c._Location(index.project, rel, 1)
+        if layer == 'compose':
+            _compose_ports(text, loc, ports)
+        if layer == 'script':
+            _scripts(text, loc, copies)
+            if not _DELIVERY.search(rel):
+                return
+        if layer == 'settings':
+            try:
+                files[loc] = layer, _settings(text)
+            except (ValueError, RecursionError):
+                scan.partial = True
+        else:
+            keys, mappings = _names(text, layer)
+            aliases.update({(index.project, key): value for key, value in mappings.items()})
+            files[loc] = layer, keys
+
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        c._walk(root, fd, '', scan, visit)
+    finally:
+        os.close(fd)
+    return scan.partial
+
+
+def audit(roots: dict[str, Path], *, limit=50) -> dict:
+    if not roots or not 1 <= limit <= 500:
+        raise ValueError('Укажите проекты и limit от 1 до 500')
+    indexes, files, aliases, copies, partial = [], {}, {}, defaultdict(list), []
+    ports = defaultdict(dict)
+    for project, path in sorted(roots.items()):
+        root = Path(path).absolute()
+        if root == Path(root.anchor) or not common.source_path(root, '.') or common.is_sensitive(str(root)):
+            raise ValueError('Недопустимый корень проекта')
+        index = c._index(project, root)
+        indexes.append(index)
+        if index.partial or _delivery(root, index, files, aliases, copies, ports) or index.invalid:
+            partial.append(project)
+    findings = []
+    total = 0
+    for rows in (_http(indexes, ports), _config(files, aliases), _drift(copies)):
+        for row in rows:
+            total += 1
+            if len(findings) < limit:
+                findings.append(row)
+    return {'projects': sorted(roots), 'partial': partial, 'inferred': True, 'total': total,
+            'truncated': total > limit, 'findings': findings}
+
+
+def _run(args):
+    roots = {}
+    for item in args.roots:
+        name, sep, path = item.partition('=')
+        if not sep:
+            path, name = item, Path(item).absolute().name
+        if not name or not path or name in roots:
+            raise ValueError('Нужны уникальные проекты [имя=]путь')
+        roots[name] = Path(path)
+    print(json.dumps(audit(roots, limit=args.limit), ensure_ascii=False, indent=2))
+
+
+def register(sub):
+    parser = sub.add_parser('interfaces', help='Сверить HTTP, имена настроек и копии Bash между проектами')
+    parser.add_argument('roots', nargs='+', metavar='[NAME=]PATH')
+    parser.add_argument('--limit', type=int, default=50)
+    parser.set_defaults(fn=_run)

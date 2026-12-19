@@ -172,7 +172,8 @@ def _run(args):
     os.environ.update(GRAFIT_HOST=args.host, GRAFIT_PORT=str(args.port))
     tls = {}
     if args.cmd == 'ui':
-        projects = args.project or sorted(common.load_registry())
+        from . import inventory
+        projects = args.project or sorted(inventory.valid_roots())
         app = create_app(ui=Workspace(args.workspace, projects))
     else:
         if bool(args.cert) != bool(args.key) or (args.listen not in _LOCAL and not args.cert):
@@ -189,7 +190,7 @@ def register(sub):
         p = sub.add_parser(name, help=description)
         p.add_argument('--http-port', '--port', dest='http_port', type=int, default=6402 if name == 'ui' else 6403)
         if name == 'ui':
-            p.add_argument('--project', action='append', help='графы для показа, по умолчанию весь реестр')
+            p.add_argument('--project', action='append', help='графы для показа, по умолчанию проекты с каталогом на диске')
             p.add_argument('--workspace', default='local')
             p.set_defaults(listen='127.0.0.1')
         else:

@@ -134,7 +134,8 @@ def test_legacy_calls_do_not_inflate_observable_query_denominators(tmp_path):
     path = tmp_path / 'calls.jsonl'
     search = {'project': 'app', 'tool': 'grafit_search', 'n': 0}
     new = {**search, **telemetry.annotate('app', 'grafit_search', _QUERY)}
-    rows = [search, dict(search, query_hash='a' * 24), new, dict(new, grafit_version='9.1.4', schema_version=3),
+    rows = [search, dict(search, query_hash='a' * 24), new,
+            dict(new, grafit_version='9.1.4', schema_version=telemetry.SCHEMA_VERSION + 1),
             dict(new, project='app,other')]
     path.write_text('\n'.join(map(json.dumps, rows)) + '\n{invalid')
     result = telemetry.summary(path, ['app'])

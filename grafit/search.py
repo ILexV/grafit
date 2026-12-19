@@ -6,7 +6,7 @@
 from __future__ import annotations
 import math
 import os
-from . import common, query_cache, ranking
+from . import common, query_cache, ranking, telemetry
 
 _RERANK_PREF = [
     "jinaai/jina-reranker-v2-base-multilingual",
@@ -37,7 +37,8 @@ def embed_query(model, cfg, question):
         t = ("query: " + question) if cfg["is_e5"] else question
         if isinstance(model, common.RemoteEmbedder):
             return next(model.embed([t], priority="interactive")).tolist()
-        return next(iter(model.embed([t]))).tolist()
+        with telemetry.phase("embed"):
+            return next(iter(model.embed([t]))).tolist()
 
     if not cfg.get("model"):
         return compute()
@@ -214,7 +215,7 @@ def search_ex(graph, qvec, question, k=8, cand=60, test_penalty=0.5,
               drop_generic=True, reranker=None, hybrid=True, rrf_c=60, lex_weight=0.4,
               kind="all", dedupe=True, hide_fragments=True, collapse=True, _vcand=None, *,
               project=None, freshness=None, config=None, endpoint=None, exclude=(),
-              dictionary=None, language="", feedback_question=None, _pools=None) -> dict:
+              dictionary=None, language="", feedback_question=None, use_feedback=True, _pools=None) -> dict:
     """Поиск с фильтром по виду узлов, дедупом и скрытием reference-фрагментов.
 
     Фильтр kind отсёк всё → честно пустой rows (+ filtered_out — сколько кандидатов было
@@ -230,7 +231,7 @@ def search_ex(graph, qvec, question, k=8, cand=60, test_penalty=0.5,
     project — имя графа для явных оценок feedback. Для общего кэша передать также
     freshness из common.graph_freshness, config модели и endpoint=(host, port).
     Без достоверного снимка или с произвольным реранкером результат не кэшируется."""
-    votes = query_cache.confirmed(project, feedback_question or question) if project and hybrid else {}
+    votes = query_cache.confirmed(project, feedback_question or question) if use_feedback and project and hybrid else {}
     profile = (project, language, config or {})
 
     def compute():
@@ -262,7 +263,7 @@ def _search(graph, qvec, question, k, cand, test_penalty, drop_generic, reranker
         vcand = max(cand, k * 8, VEC_POOL)
     else:
         vcand = cand
-    vec_rows = graph.query(_VEC_Q, params={"cand": vcand, "q": qvec}).result_set
+    vec_rows = common.vector_rows(graph, _VEC_Q, {"cand": vcand, "q": qvec})
     vec_rows.sort(key=lambda row: (row[7], row[0]))
     # У переформулировок меняется вектор, но не исходные имена, стек и full-text.
     # Кэш живёт только в одном lookup для одного проекта и фильтра.
@@ -324,7 +325,8 @@ def _search(graph, qvec, question, k, cand, test_penalty, drop_generic, reranker
             scores[nid] += weight * rrf_c / (rrf_c + i)
             reasons[nid].append(f"{source} №{i + 1}")
     if evidence:
-        query.rerank(evidence, scores, reasons, links)
+        with telemetry.phase("ranking"):
+            query.rerank(evidence, scores, reasons, links)
     for nid in ids:
         if nid in votes:
             # Одна оценка сдвигает близкие результаты, но не заменяет точное имя,

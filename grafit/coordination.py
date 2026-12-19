@@ -57,6 +57,7 @@ def _declaration(roots, row, graphs):
     task = {'id': plan.name, 'agent': plan.agent, 'project': project, 'change': plan.change,
             'description': description, 'files': sorted(plan.files), 'symbols': plan.selectors,
             'contracts': plan.contracts, 'context': context, 'depends_on': plan.depends,
+            'masks': plan.masks, 'exclude': plan.exclude,
             'ttl': ttl, 'stale': False, 'unresolved': plan.unresolved, 'indexed': scope['indexed'],
             'partial': scope['partial']}
     return task, scope
@@ -81,6 +82,8 @@ class Registry:
             db.execute('''CREATE TABLE IF NOT EXISTS events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, event TEXT NOT NULL)''')
             db.execute('CREATE INDEX IF NOT EXISTS event_cursor ON events (owner, id)')
+            db.execute('''CREATE TABLE IF NOT EXISTS conflicts (
+                owner TEXT, project TEXT, digest TEXT NOT NULL, PRIMARY KEY (owner, project))''')
 
     @contextmanager
     def _transaction(self):
@@ -104,7 +107,30 @@ class Registry:
                 self._emit(db, json.loads(raw), 'task_expired')
         return bool(expired)
 
-    def _sync(self, db):
+    def _conflicts(self, db, tasks, scopes):
+        """Публикуем изменения и снятие конфликтов в той же транзакции, что и бронь."""
+        previous = dict(db.execute('SELECT project,digest FROM conflicts WHERE owner=?', (self._owner,)))
+        if len(tasks) < 2 and not previous:
+            return
+        grouped = {}
+        for item in advice(list(tasks.values()), scopes)['conflicts']:
+            for project in {tasks[name]['project'] for name in item['tasks']}:
+                grouped.setdefault(project, []).append(item)
+        for project in sorted(grouped.keys() | previous.keys()):
+            items = grouped.get(project, [])
+            digest = _digest(items)
+            if previous.get(project) == digest:
+                continue
+            if items:
+                db.execute('INSERT OR REPLACE INTO conflicts VALUES (?,?,?)', (self._owner, project, digest))
+            else:
+                db.execute('DELETE FROM conflicts WHERE owner=? AND project=?', (self._owner, project))
+            self._emit(db, {'project': project, 'id': None}, 'conflicts', count=len(items),
+                       tasks=sorted({name for item in items for name in item['tasks']
+                                     if tasks[name]['project'] == project}),
+                       kinds=sorted({item['kind'] for item in items}))
+
+    def _sync(self, db, *, changed_tasks=True):
         """Сравнивать с последней отметкой, не с моментом очередного подключения SSE."""
         tasks, scopes, watches = {}, {}, {}
         for name, task, scope, watch in db.execute(
@@ -141,13 +167,15 @@ class Registry:
             if old is not None:
                 direct = [sf for sf, value in files.items() if old['files'][sf] != value]
                 changed = [sf for sf, value in links.items() if old['links'][sf] != value]
-                changed_tasks = [dep for dep, value in deps.items() if old['deps'][dep] != value]
-                if changed or changed_tasks:
-                    self._emit(db, task, 'dependency_changed', files=changed, dependencies=changed_tasks)
+                changed_deps = [dep for dep, value in deps.items() if old['deps'][dep] != value]
+                if changed or changed_deps:
+                    self._emit(db, task, 'dependency_changed', files=changed, dependencies=changed_deps)
                 task['stale'] = True
-                self._emit(db, task, 'context_stale', files=sorted(set(direct + changed)), dependencies=changed_tasks)
+                self._emit(db, task, 'context_stale', files=sorted(set(direct + changed)), dependencies=changed_deps)
             db.execute('UPDATE tasks SET task=?, watch=? WHERE owner=? AND id=?',
                        (json.dumps(task), json.dumps(current), self._owner, name))
+        if changed_tasks:
+            self._conflicts(db, tasks, scopes)
         return list(tasks.values()), scopes
 
     def upsert(self, task: dict) -> dict:
@@ -185,8 +213,7 @@ class Registry:
 
     def poll(self):
         with self._transaction() as db:
-            self._expire(db, time.time())
-            self._sync(db)
+            self._sync(db, changed_tasks=self._expire(db, time.time()))
 
     def events(self, after: int = 0) -> list[dict]:
         if type(after) is not int or not 0 <= after < 2**63:
@@ -199,6 +226,5 @@ class Registry:
 
     def snapshot(self) -> dict:
         with self._transaction() as db:
-            self._expire(db, time.time())
-            tasks, scopes = self._sync(db)
+            tasks, scopes = self._sync(db, changed_tasks=self._expire(db, time.time()))
         return advice(tasks, scopes)

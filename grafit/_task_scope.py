@@ -1,31 +1,148 @@
 """Проекция зависимостей задачи при регистрации. Без сниппетов и текстов узлов."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
+from fnmatch import fnmatchcase
 from hashlib import blake2s
-from pathlib import Path
+from itertools import combinations
+import os
+import re
+import stat
 
 from . import common, nav, orchestration as orch, review_graph
 from ._task_copies import _source
 
 
+def expand(root, tasks):
+    """Один обход на проект, без перехода по ссылкам. Явные пути не обязаны существовать."""
+    prefixes = {re.split(r'[*?[]', pattern, 1)[0].rpartition('/')[0] for t in tasks for pattern in t.masks}
+
+    def incomplete(_error=None):
+        for task in tasks:
+            task.partial = True
+
+    visited = 0
+    for directory, dirs, files, fd in os.fwalk(root, onerror=incomplete):
+        prefix = os.path.relpath(directory, root)
+        prefix = '' if prefix == '.' else prefix + '/'
+        if prefix and ('.git' in dirs or '.git' in files):
+            dirs.clear()
+            continue
+        visited += len(dirs) + len(files)
+        if visited > 50000:
+            incomplete()
+            return
+        dirs[:] = sorted(d for d in dirs if d not in {'node_modules', '.venv', '__pycache__', 'graphify-out'}
+                         and orch._valid_file(prefix + d)
+                         and any(not p or p == prefix + d or p.startswith(prefix + d + '/')
+                                 or prefix.startswith(p + '/') for p in prefixes))
+        for name in sorted(files):
+            sf = prefix + name
+            if not orch._valid_file(sf):
+                continue
+            for task in tasks:
+                if not task.matches(sf) or sf in task.files:
+                    continue
+                if len(task.files) >= 256:
+                    task.partial = True
+                    tasks = [t for t in tasks if t is not task]
+                    if not tasks:
+                        return
+                    continue
+                try:
+                    if stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
+                        task.files.add(sf)
+                except OSError:
+                    task.partial = True
+
+
+def _advance(patterns, char):
+    """Остатки масок после одного символа; **/ пропускает целые сегменты, * — нет."""
+    result = set()
+    for mask in patterns:
+        while mask:
+            if mask == '**':
+                result.add(mask)
+                break
+            if mask.startswith('**/'):
+                if char != '/':
+                    result.add('*/' + mask)
+                mask = mask[3:]
+                continue
+            if mask[0] == '*':
+                if char != '/':
+                    result.add(mask)
+                mask = mask[1:]
+                continue
+            end = mask.find(']', 2) if mask[0] == '[' else -1
+            if end != -1:
+                if char != '/' and fnmatchcase(char, mask[:end + 1]):
+                    result.add(mask[end + 1:])
+            elif mask[0] == char or (mask[0] == '?' and char != '/'):
+                result.add(mask[1:])
+            break
+    return frozenset(result)
+
+
+def _intersection(a, b):
+    """Ищем свидетельство пересечения с учётом запретов даже до создания файлов.
+
+    Состояние состоит из остатков двух наборов разрешений и объединения запретов.
+    Наружу не отдаём выдуманный путь. При исчерпании бюджета явно помечаем неполноту.
+    """
+    start = frozenset(a.masks), frozenset(b.masks), frozenset(a.exclude + b.exclude)
+    chars = set('x0a./_-') | set(''.join((*start[0], *start[1], *start[2])))
+    # Для диапазонов нужны представители классов по обе стороны границы.
+    chars.update(chr(ord(c) + 1) for c in tuple(chars) if ord(c) < 0x10ffff)
+    alphabet = sorted(c for c in chars if c.isprintable() and c not in ':\\')
+    queue = deque([(start, '')])
+    seen = set()
+    budget = 100000
+    while queue:
+        state, path = queue.popleft()
+        key = state, not path or path.endswith('/')
+        if key in seen:
+            continue
+        seen.add(key)
+        if not key[1] and a.matches(path) and b.matches(path) and orch._valid_file(path):
+            return True
+        if len(path) >= 384:
+            continue
+        budget -= len(alphabet) * sum(map(len, state))
+        if budget < 0:
+            a.partial = b.partial = True
+            break
+        for char in alphabet:
+            if char == '/' and key[1]:
+                continue
+            left = _advance(state[0], char)
+            if left and (right := _advance(state[1], char)):
+                queue.append(((left, right, _advance(state[2], char)), path + char))
+    return False
+
+
+def mask_conflicts(plans, conflicts):
+    """Бронь включает также ещё не созданные файлы другой задачи."""
+    if not any(t.masks for t in plans.values()):
+        return
+    for a, b in combinations((t for t in plans.values() if t.change != 'read'), 2):
+        if a.project != b.project or not (a.masks or b.masks) or not a.files.isdisjoint(b.files):
+            continue
+        path = next((sf for t, other in ((a, b), (b, a)) if t.masks
+                     for sf in sorted(other.files) if t.matches(sf)), None)
+        if path:
+            conflicts.append({'kind': 'file', 'tasks': [a.name, b.name], 'project': a.project, 'file': path})
+        elif a.masks and b.masks and _intersection(a, b):
+            conflicts.append({'kind': 'scope', 'tasks': [a.name, b.name], 'project': a.project, 'inferred': True})
+
+
 def _graph(project, root):
-    # Сначала путь, затем имя: разные workspace могут использовать одинаковый alias.
-    registry = common.load_registry()
-    candidates = [name for name, directory in registry.items() if Path(directory).resolve() == root]
-    preferred = common.graph_name(project)
-    if preferred in candidates:
-        name = preferred
-    elif len(candidates) == 1:
-        name = candidates[0]
-    else:
+    from . import workspace
+    roots = {project: root}
+    if project not in workspace.graph_names(roots):
         return None
-    stored = common.load_meta().get(name, {}).get('root')
-    if stored and Path(stored).resolve() != root:
-        return None
-    # Учитываем в том числе переданные серверу --host и --port.
     from . import mcp_server
-    return mcp_server._workspace_graphs({name: root}, required=False).get(name)
+    return mcp_server._workspace_graphs(roots, required=False).get(project)
 
 
 def _key(nid):
@@ -146,17 +263,21 @@ def advice(tasks, scopes):
         task = orch._Task(name, row['agent'], project, row['change'], set(row['files']),
                           row['symbols'], row['depends_on'], row['contracts'], scoped=set(scope['scoped']),
                           nodes=scope['nodes'], planned={tuple(item) for item in scope['planned']},
-                          unresolved=row['unresolved'])
+                          unresolved=row['unresolved'], masks=row.get('masks', []), exclude=row.get('exclude', []))
         plans[name] = task
         for sf in row['files']:
             by_file[project, sf].append(name)
         if task.change != 'read':
+            for mask in task.masks:
+                claims[project, 'mask', mask].append(name)
             for kind in ('file', 'symbol', 'contract'):
                 for target in row[kind + 's']:
                     claims[project, kind, target].append(name)
     reservations = [{'project': p, 'kind': k, 'target': t, 'tasks': names, 'advisory': True}
                     for (p, k, t), names in claims.items()]
     _, conflicts = orch._overlaps(plans, by_file)
+    for row in tasks:
+        row['partial'] |= plans[row['id']].partial
     dependencies = _dependencies(plans, scopes, by_file, conflicts)
     schedule = orch._advice(plans, dependencies, conflicts)
     return {'tasks': tasks, 'reservations': reservations, 'conflicts': conflicts,

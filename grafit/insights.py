@@ -345,7 +345,7 @@ def review_diff(graph, root: Path, base: str, *, mode: str = "worktree", head: s
     dependencies, cycles, limited = review_graph.dependencies(before, after, changes, page_set)
     renames, rename_limit = review_graph.renames(before, after, page_set)
     by_file, labels = defaultdict(list), {}
-    if files:
+    if files and graph is not None:
         rows = common.query_all(graph, "MATCH (n:Entity) WHERE n.file_type = 'code' AND n.source_file IN $files "
                                 "RETURN n.source_file, n.id, n.label, n.source_location", "n.id",
                                 {"files": files + [str(root / sf) for sf in files]})
@@ -380,7 +380,7 @@ def review_diff(graph, root: Path, base: str, *, mode: str = "worktree", head: s
     ids = list(dict.fromkeys(ids))
     missing = list(dict.fromkeys(missing))
     deps, truncated = _dependents(graph, ids)
-    related, lookup_limit = _review_tests(graph, ids, labels, missing)
+    related, lookup_limit = _review_tests(graph, ids, labels, missing) if graph is not None else ([], bool(files))
     hits.extend(related)
     tests = _best_tests([h for h in hits if changes.get(h["sf"].removeprefix(str(root) + "/")) != "D"])
     signatures = _signatures(graph, items, root, changes, before, dependencies)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import hashlib
+from itertools import islice
 import json
 import os
 import sqlite3
@@ -11,6 +12,65 @@ import zlib
 from cryptography.exceptions import InvalidTag
 
 from . import common, query_cache, sources
+
+
+def legacy_compatible(cfg, prev, model, host, port):
+    """До 0.2 версия была только в config.json, не в метаданных отдельных графов."""
+    dim = cfg.get("dim")
+    if (cfg.get("model") != model or not cfg.get("fastembed")
+            or type(dim) is not int or dim < 1
+            or cfg.get("is_e5", "e5" in model.lower()) != ("e5" in model.lower())):
+        return False
+    expected = {"model": model, "fastembed": cfg["fastembed"], "dim": dim,
+                "db_host": host, "db_port": port}
+    return all(prev.get(k, v) == v for k, v in expected.items())
+
+
+def _valid_vector(vector, dim):
+    import numpy as np
+    return (np.shape(vector) == (dim,) and np.isfinite(vector).all() and np.any(vector))
+
+
+def migrate_vectors(conn, model, dim, missing, passages, embedder, batch, job):
+    """Переносим только нужные поля. До успешной проверки пробы нет записей в Redis."""
+    import numpy as np
+
+    found = {}
+    while keys := list(islice(missing, 512)):
+        job.advance(job.done)
+        old = {common.text_hash(model, passages[k]): k for k in keys}
+        try:
+            cached = common.emb_cache_get(conn, model, list(old))
+        except ValueError:  # повреждены байты float32
+            common.log("старый кэш эмбеддингов повреждён — пересчёт")
+            return {}
+        for legacy, vector in cached.items():
+            if not _valid_vector(vector, dim):
+                common.log("несовместимый вектор старого кэша — пересчёт")
+                return {}
+            found[old[legacy]] = vector
+    if not found:
+        return {}
+
+    # Равномерная проба по всему набору, включая оба конца. При несовпадении
+    # не доверяем ни одному полю, но заново полученные векторы уже пригодны.
+    count = min(len(found), 8, max(2, (len(found) + 3) // 4))
+    positions = {i * (len(found) - 1) // max(1, count - 1) for i in range(count)}
+    sample = [k for i, k in enumerate(found) if i in positions]
+    fresh = dict(zip(sample, embedder.embed([passages[k] for k in sample],
+                                           batch_size=min(batch, count), parallel=None), strict=True))
+    if not all(_valid_vector(v, dim) for v in fresh.values()):
+        raise RuntimeError("некорректная контрольная выборка эмбеддингов")
+    if not all(np.allclose(found[k], v, rtol=1e-4, atol=1e-5) for k, v in fresh.items()):
+        common.log("контрольная выборка старого кэша не совпала — пересчёт")
+        found = fresh
+    else:
+        job.migrated += len(found)
+        common.log(f"перенесено эмбеддингов из старого кэша: {len(found)}, проверено: {count}")
+    entries = iter(found.items())
+    while chunk := dict(islice(entries, 512)):
+        common.emb_cache_put(conn, model, chunk)
+    return found
 
 
 def _key(value) -> bytes:

@@ -13,7 +13,7 @@ import time
 
 from cryptography.exceptions import InvalidTag
 
-from . import common, decls, dupes, nav, query_cache, reports, review_git, review_graph, telemetry
+from . import __version__, common, decls, dupes, nav, query_cache, reports, review_git, review_graph, telemetry
 
 _TTL = 24 * 3600
 _SLOTS = 128
@@ -40,19 +40,51 @@ def _seal(cipher, scope, data):
     return base64.urlsafe_b64encode(nonce + cipher.encrypt(nonce, raw, scope)).decode('ascii')
 
 
-def _open(cipher, scope, token):
+def _open(cipher, scope, token, *, ttl=_TTL):
     try:
         data = base64.b64decode(token, altchars=b'-_', validate=True)
         created, value = json.loads(cipher.decrypt(data[:12], data[12:], scope))
     except (ValueError, InvalidTag):
         return None
-    if 0 <= time.time() - created < _TTL:
+    if 0 <= time.time() - created < ttl:
         return created, value
     return None
 
 
-def observe(project, question, items):
-    """Только показанная страница и только идентификаторы. Не сохраняем текст запроса и сниппеты."""
+def _corpus_scope(project):
+    # Разметка общая для проекта, не привязана к одному агенту.
+    return hashlib.sha256(reports.compact(['regression', 1, project]).encode()).digest()
+
+
+def captured_queries(project):
+    """Шифрованный локальный корпус; только явно полезные ответы, не клики или гипотезы."""
+    if os.getenv('GRAFIT_USAGE_LOG') == '0':
+        return []
+    cipher = _key()
+    if cipher is None:
+        return []
+    expected = defaultdict(set)
+    for (query, node), useful in reports.feedback_votes(project).items():
+        if useful and re.fullmatch('[a-f0-9]{64}', query):
+            expected[query].add(node)
+    scope = _corpus_scope(project)
+    queries = []
+    for query, nodes in sorted(expected.items()):
+        slot = int(query[:8], 16) % 512
+        path = common.HOME / 'signals' / f'{scope.hex()}.{slot}'
+        for row in telemetry._tail(path, 65536):
+            if not isinstance(row.get('corpus'), str):
+                continue
+            sample = _open(cipher, scope, row['corpus'], ttl=30 * _TTL)
+            if sample:
+                question, kind = sample[1]
+                if reports.question_hash(question) == query:
+                    queries.append({'q': question, 'kind': kind, 'nodes': sorted(nodes)})
+    return queries
+
+
+def observe(project, question, items, *, kind='prod'):
+    """Обычно храним только идентификаторы. Текст — только в явном opt-in корпусе, не в usage."""
     if os.getenv('GRAFIT_USAGE_LOG') == '0' or not project or not question.strip():
         return
     rows = []
@@ -78,6 +110,11 @@ def observe(project, question, items):
     path = common.HOME / 'signals' / f'{scope.hex()}.{slot}'
     try:
         common.atomic_json(path, {'page': _seal(cipher, scope, [query, rows])}, compact=True)
+        if os.getenv('GRAFIT_QUERY_CORPUS') == '1' and len(question) <= 4096:
+            scope = _corpus_scope(project)
+            slot = int(query[:8], 16) % 512
+            path = common.HOME / 'signals' / f'{scope.hex()}.{slot}'
+            common.atomic_json(path, {'corpus': _seal(cipher, scope, [question, kind])}, compact=True)
     except OSError:
         pass  # недоступный локальный журнал не должен ломать поиск
 
@@ -141,6 +178,10 @@ def _matches(root, before, after, files, observations):
                                 'evidence': 'new_call' if sf.endswith('.py') else 'new_call_inferred'}
 
 
+def reuse_id(project, query, node):
+    return telemetry._digest(reports.compact([project, query, node]))
+
+
 def reuse(project, root, before, after, files, partial, history, *, votes=None):
     """Уже прочитанные снимки review_diff: не запускаем ещё один обход Git."""
     enabled = os.getenv('GRAFIT_USAGE_LOG') != '0'
@@ -167,6 +208,14 @@ def reuse(project, root, before, after, files, partial, history, *, votes=None):
         item['query_hash'] = query[:24]
         item['confirmation_id'] = _seal(cipher, _scope(project, 'confirm'), ['reuse', query, node])
         result['suggestions'].append(item)
+    if emitted:
+        # Не записываем даже имена файлов. Повторные review_diff сворачиваем при чтении.
+        event = {'project': project, 'grafit_version': __version__, 'ts': common.now_iso(),
+                 'pairs': [reuse_id(project, q, node) for q, node in emitted]}
+        try:
+            _append('reuse.jsonl', event)
+        except OSError:
+            pass
     return result
 
 
@@ -188,15 +237,33 @@ def _pair_reasons(a, b, jaccard):
     return reasons
 
 
+def duplicate_votes(project):
+    votes = {}
+    if os.getenv('GRAFIT_USAGE_LOG') == '0':
+        return votes
+    for record in telemetry._tail(common.HOME / 'signals' / 'duplicates.jsonl', limit=None):
+        if (record.get('project') == project and isinstance(record.get('pair'), str)
+                and type(record.get('duplicate')) is bool):
+            votes[record['pair']] = record['duplicate']
+    return votes
+
+
+def duplicate_key(project, a, b, jaccard):
+    sides = dupes.pair_key(reports.compact(a), reports.compact(b))
+    return telemetry._digest(reports.compact([project, sides, round(jaccard, 5)]))
+
+
+def duplicate_ticket(project, key):
+    cipher = _key(create=True) if os.getenv('GRAFIT_USAGE_LOG') != '0' else None
+    if cipher is not None:
+        return _seal(cipher, _scope(project, 'confirm'), ['duplicate', key])
+    return None
+
+
 def _duplicates(project, root, pairs, limit):
     """Ручные вердикты считаем отдельно от эвристик; отрицательная оценка не понижает узел поиска."""
     cipher = _key(create=True) if pairs and os.getenv('GRAFIT_USAGE_LOG') != '0' else None
-    votes = {}
-    if cipher is not None:
-        for record in telemetry._tail(common.HOME / 'signals' / 'duplicates.jsonl', limit=None):
-            if (record.get('project') == project and isinstance(record.get('pair'), str)
-                    and type(record.get('duplicate')) is bool):
-                votes[record['pair']] = record['duplicate']
+    votes = duplicate_votes(project) if cipher is not None else {}
     reasons, rejected, seen, items = Counter(), Counter(), set(), []
     paths = {}
     rated = false_positives = suspected = 0
@@ -209,8 +276,7 @@ def _duplicates(project, root, pairs, limit):
         if not paths[a[1]] or not paths[b[1]]:
             continue
         a, b = (a[0], paths[a[1]], a[2]), (b[0], paths[b[1]], b[2])
-        sides = dupes.pair_key(reports.compact(a), reports.compact(b))
-        key = telemetry._digest(reports.compact([project, sides, round(pair['jaccard'], 5)]))
+        key = duplicate_key(project, a, b, pair['jaccard'])
         if key in seen:
             continue
         seen.add(key)
@@ -246,6 +312,13 @@ def _duplicates(project, root, pairs, limit):
                      'false для ложного срабатывания, true для настоящего дубля. Доля только по размеченным парам.'}
 
 
+def _append(name, record):
+    fd = os.open(common.HOME / 'signals' / name,
+                 os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, 'a', encoding='utf-8') as stream:
+        stream.write(reports.compact(record) + '\n')
+
+
 def confirm(project, confirmation_id, useful):
     """Принимаем только выданную этому проекту и агенту рекомендацию, не произвольный хеш запроса."""
     cipher = _key()
@@ -256,13 +329,11 @@ def confirm(project, confirmation_id, useful):
     _, payload = ticket
     if payload[0] == 'reuse':
         _, query, node = payload
-        return {'kind': 'reuse', **reports.feedback_hashed(project, query, node, useful)}
+        return {'kind': 'reuse', **reports.feedback_hashed(project, query, node, useful, reuse=True)}
     _, key = payload
-    record = {'project': project, 'ts': common.now_iso(), 'pair': key, 'duplicate': useful}
-    fd = os.open(common.HOME / 'signals' / 'duplicates.jsonl',
-                 os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    with os.fdopen(fd, 'a', encoding='utf-8') as stream:
-        stream.write(reports.compact(record) + '\n')
+    record = {'project': project, 'ts': common.now_iso(), 'pair': key, 'duplicate': useful,
+              'grafit_version': __version__}
+    _append('duplicates.jsonl', record)
     return {'kind': 'duplicate', **record}
 
 

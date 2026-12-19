@@ -12,6 +12,8 @@ import time
 
 from . import common, contracts, pipeline
 
+_INDEX_FIELDS = ('nodes', 'edges', 'short', 'built_at', 'model')
+
 
 def _roots(projects):
     registry = common.load_registry()
@@ -42,6 +44,38 @@ def _resources():
     return {'cpu': psutil.cpu_percent(interval=0.05), 'ram_percent': ram.percent,
             'ram_used_mb': (ram.total - ram.available) >> 20, 'ram_total_mb': ram.total >> 20,
             'gpu': hardware.gpu_metrics()}
+
+
+def _granted_graphs(roots, *, required):
+    from . import mcp_server, workspace
+    # HTTP grants name specific graphs. An alias at the same path is not a substitute.
+    granted = workspace.Roots(adapter={})
+    granted.update(roots)
+    granted.preferred = {name: name for name in roots}
+    return mcp_server._workspace_graphs(granted, required=required)
+
+
+def _quality_index(name, root):
+    """Compare with the granted working tree; a DB outage must not hide local diagnostics."""
+    from redis.exceptions import RedisError
+    from . import insights, inventory
+    fresh = common.graph_freshness(name, root)
+    meta = fresh.get('graph') or {}
+    index = {k: meta.get(k) for k in _INDEX_FIELDS}
+    index.update(state=fresh['state'], reason=fresh.get('reason'), stale=common.is_stale(fresh),
+                 behind=fresh.get('behind'), coverage=None, **inventory.drift(fresh, root))
+    try:
+        graph = _granted_graphs({name: root}, required=False).get(name)
+        if graph is None:
+            return {**index, 'availability': 'missing'}
+        rows = common.query_all(graph, "MATCH (n:Entity) WHERE n.file_type = 'code' "
+                                "RETURN DISTINCT n.source_file AS sf", 'sf')
+    except (RedisError, OSError, ValueError):
+        return {**index, 'availability': 'unavailable'}
+    coverage = insights._file_coverage(root, {sf for sf, in rows if insights._visible(sf)})
+    if coverage:
+        index['coverage'] = {k: coverage[k] for k in ('expected', 'indexed', 'missing', 'percent', 'scope')}
+    return {**index, 'availability': 'loaded'}
 
 
 class Workspace:
@@ -81,8 +115,8 @@ class Workspace:
     def status(self, admin):
         cfg = common.load_config() or {}
         meta = common.load_meta()
-        projects = [{'name': name, **{k: meta.get(name, {}).get(k) for k in
-                                      ('nodes', 'edges', 'short', 'built_at', 'model')}} for name in self.roots]
+        projects = [{'name': name, **{k: meta.get(name, {}).get(k) for k in _INDEX_FIELDS}}
+                    for name in self.roots]
         data = {'workspace': self.name, 'projects': projects,
                 'indexing': [{k: v for k, v in item.items() if k in
                               ('project', 'state', 'done', 'total', 'speed', 'eta', 'stage')}
@@ -100,7 +134,6 @@ class Workspace:
                           for (a, b, label), count in sorted(edges.items())]}
 
     def settings(self, route, body):
-        from . import installer
         if route == 'pause':
             if not isinstance(body.get('paused'), bool):
                 raise ValueError('paused: boolean')
@@ -111,12 +144,19 @@ class Workspace:
         if not isinstance(apply, bool) or not isinstance(instructions, bool):
             raise ValueError('apply и instructions: boolean')
         if route == 'configure':
+            from . import installer
             project, client = body.get('project'), body.get('client')
             if project not in self.roots or client not in ('claude', 'omp', 'opencode', 'codex'):
                 raise ValueError('Выбери доступный проект и клиент')
+            include = body.get('include')
+            if include is not None and (not instructions or not isinstance(include, bool)):
+                raise ValueError('include: boolean при обновлении инструкций')
             def run(commit):
-                return installer.configure(self.roots[project], client, apply=commit, instructions=instructions)
-            key = route, project, client, instructions
+                plan = installer.configure(self.roots[project], client, apply=commit,
+                                           instructions=instructions, include=include)
+                plan.pop('root', None)
+                return plan
+            key = route, project, client, instructions, include
         else:
             model = body.get('model')
             if model not in _models():
@@ -129,6 +169,10 @@ class Workspace:
             key = route, model
         with self._lock:
             preview = run(False)
+            if preview.get('blocked'):
+                # Never authorize or enqueue a blocked plan from the web UI, even on a stale apply.
+                self._preview.pop(key, None)
+                return preview
             fingerprint = hashlib.sha256(json.dumps(preview, sort_keys=True).encode()).digest()
             if not apply:
                 self._preview[key] = fingerprint, time.monotonic()
@@ -157,9 +201,21 @@ class Workspace:
                 raise PermissionError
             return self.registry.upsert(data)
         elif method == 'POST':
-            if route in ('pause', 'model', 'configure'):
+            if route in ('pause', 'model', 'configure', 'quality'):
                 if role != 'local':
                     raise PermissionError
+                if route == 'quality':
+                    from . import analytics, readiness
+                    name = data.get('project')
+                    if not isinstance(name, str) or name not in self.roots or data.keys() != {'project'}:
+                        raise PermissionError
+                    root = self.roots[name]
+                    access = readiness.role_access(root)
+                    summary = analytics.dashboard([name], access=access)
+                    fields = ('calls', 'errors', 'errors_by_tool', 'error_reasons', 'latency',
+                              'degradation', 'degraded', 'usefulness', 'window_bytes', 'logging')
+                    return {'project': name, 'metrics': {k: summary[k] for k in fields},
+                            'roles': readiness.role_summary(root, access=access), 'index': _quality_index(name, root)}
                 return self.settings(route, data)
             return self.analysis(route, data)
         raise LookupError
@@ -181,7 +237,7 @@ class Workspace:
             from . import orchestration
             if not isinstance(data.get('offline', False), bool):
                 raise ValueError('offline: boolean')
-            graphs = {} if data.get('offline') else m._workspace_graphs(roots, required=False)
+            graphs = {} if data.get('offline') else _granted_graphs(roots, required=False)
             return orchestration.analyze(roots, graphs, data['tasks'], architecture=data.get('architecture'),
                                          limit=data.get('limit', 30))
         if route == 'flow':
@@ -189,7 +245,7 @@ class Workspace:
             source = data['source']
             if not isinstance(source, str) or not isinstance(data.get('reverse', False), bool):
                 raise ValueError('source: str, reverse: boolean')
-            graphs = {} if source.startswith('field:') else m._workspace_graphs(roots, required=True)
+            graphs = {} if source.startswith('field:') else _granted_graphs(roots, required=True)
             return flow.trace(graphs, roots, name, source, reverse=data.get('reverse', False),
                               hops=data.get('hops', 4), limit=data.get('limit', 60))
         if route == 'architecture':

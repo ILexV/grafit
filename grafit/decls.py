@@ -3,11 +3,13 @@
 Нужно, чтобы искать дубли НОВОГО кода, которого ещё нет в графе: similar по всему файлу или
 диффу (приёмка: «git diff --name-only → один вызов на файл») и хук Claude Code после Write/Edit.
 Разбор — регулярками по строкам, без парсеров: важна не полнота AST, а дешёвое «какие функции,
-компоненты, классы, методы тут объявлены и на какой строке». Языки: TS/JS, C#, Python.
+компоненты, классы, методы тут объявлены и на какой строке». Остальные языки — extractors.
 """
 from __future__ import annotations
 import re, subprocess
 from pathlib import Path
+
+from . import extractors
 
 _TS_EXT = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"}
 _CS_EXT = {".cs"}
@@ -51,7 +53,7 @@ def _patterns(path: str):
 
 
 def supported(path: str) -> bool:
-    return _patterns(path) is not None
+    return _patterns(path) is not None or extractors.language(path) is not None
 
 
 def declarations(path: str, text: str) -> list[tuple[str, int]]:
@@ -59,7 +61,7 @@ def declarations(path: str, text: str) -> list[tuple[str, int]]:
     в порядке появления; одно имя — один раз (перегрузки — первая)."""
     pats = _patterns(path)
     if not pats:
-        return []
+        return [(s.name, s.line) for s in extractors.symbols(path, text)]
     out, seen = [], set()
     for i, line in enumerate(text.splitlines(), 1):
         if line.lstrip().startswith(("//", "#", "*", "/*")):
@@ -112,9 +114,16 @@ def changed_lines(root, rel: str, base: str = "HEAD") -> set[int] | None:
 
 def changed_declarations(path: str, text: str, changed: set[int] | None) -> list[tuple[str, int]]:
     """Объявления, чьё тело задето изменёнными строками (changed=None — все: файл новый)."""
-    decls = declarations(path, text)
     if changed is None:
-        return decls
+        return declarations(path, text)
+    if not changed:
+        return []
+    if extractors.language(path):
+        from bisect import bisect_left
+        ordered = sorted(changed)
+        return [(s.name, s.line) for s in extractors.symbols(path, text)
+                if (i := bisect_left(ordered, s.line)) < len(ordered) and ordered[i] <= s.end]
+    decls = declarations(path, text)
     lines = text.splitlines()
     return [(name, a) for name, a, b in spans(decls, lines) if any(a <= x <= b for x in changed)]
 

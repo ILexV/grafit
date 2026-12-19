@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import OrderedDict, defaultdict
+from hashlib import blake2b
 from pathlib import Path
 import os
 import re
@@ -31,6 +32,7 @@ class _Site(NamedTuple):
     line: int
     method: str = ""
     fields: tuple[_Field, ...] | None = None
+    authority: tuple[bytes, int] | None = None
 
 
 class _Location(NamedTuple):
@@ -47,7 +49,7 @@ _PY = re.compile(r'''\#[^\n]*|"""[\s\S]*?"""|''' + r"'''[\s\S]*?'''|" + _QUOTED)
 _VERBS = "get|post|put|delete|patch|head|options"
 _CALL = re.compile(
     rf"(?P<decorator>[@\[])?\b(?:(?P<owner>\w+)\s*\.\s*)?"
-    rf"(?P<fn>(?:map|http)?(?:{_VERBS})(?:Mapping|(?:AsJson|FromJson)?Async)?|"
+    rf"(?P<fn>(?:map|http)?(?:{_VERBS})(?:Mapping|(?:AsJson|FromJson|String|Stream|ByteArray)?Async)?|"
     r"route|axios|request|\w*fetch|api|authSnapshotRead|emit|publish|subscribe|on|once|"
     r"SendAsync|SubscribeMessage|addEventListener)\b(?:\s*<[^;()]{1,200}>)?\s*\(\s*"
     r"(?P<arg>[$@f]?\x01|\{)", re.I)
@@ -116,10 +118,33 @@ def _options(code, strings, start):
     return result
 
 
+def _host(name):
+    # No hostnames or URL credentials in the contract cache or reports.
+    return blake2b(name.lower().encode(), digest_size=16).digest()
+
+
+def _authority(raw):
+    match = re.match(r'^(?:https?:)?//([\w.-]+|\[::1\]|[+*]):(\d{1,5})(?=[/?#]|$)', raw, re.I)
+    if match and 0 < int(match[2]) <= 65535:
+        return _host(match[1]), int(match[2])
+    return None
+
+
 def _calls(code, strings, line):
     bases = {m[1]: value for m in _BASE.finditer(code)
              if (value := strings[m.start(2)]).startswith(("/", "http://", "https://"))}
-    groups = {m[1]: strings[m.start(2)] for m in _GROUP.finditer(code)}
+    for binding in re.finditer(r'\b(?:app\.Run(?:Async)?|Urls\.Add|UseUrls)\s*\(\s*(\x01)', code):
+        for url in strings[binding.start(1)].split(';'):
+            if authority := _authority(url.strip()):
+                yield _Site("binding", "", line(binding.start()), authority=authority)
+    for binding in re.finditer(r'\b(?:ListenAnyIP|ListenLocalhost|app\.listen)\s*\(\s*(\d{1,5})\s*[,)]', code):
+        if 0 < int(binding[1]) <= 65535:
+            host = "localhost" if binding[0].startswith("ListenLocalhost") else "*"
+            yield _Site("binding", "", line(binding.start()), authority=(_host(host), int(binding[1])))
+    groups = {}
+    for group in _GROUP.finditer(code):
+        parent = group[0].split("=", 1)[1].partition(".")[0].strip()
+        groups[group[1]] = groups.get(parent, "").rstrip("/") + "/" + strings[group.start(2)].lstrip("/")
     controllers = [(m.end(), strings[m.start(1)].replace("[controller]", m[2].removesuffix("Controller")))
                    for m in _CONTROLLER.finditer(code)]
     for attr in re.finditer(rf"\[Http({_VERBS})(?:\(\s*\))?\s*\]", code, re.I):
@@ -171,12 +196,21 @@ def _calls(code, strings, line):
         else:
             if not route and not re.search(r"axios|http|client|api|request|session|fetch", owner, re.I):
                 continue  # Map.get, кэш, словарь и т.п.
-            method = re.sub(r"^(?:http|map)|(?:mapping|(?:asjson|fromjson)?async)$", "", fn)
+            method = re.sub(r"^(?:http|map)|(?:mapping|(?:asjson|fromjson|string|stream|bytearray)?async)$", "", fn)
         if not re.fullmatch(_VERBS, method, re.I):
             continue
+        if not route and raw.startswith(("${", "{")):
+            # An interpolated base URL isn't a path segment.
+            base = re.match(r"^\$?\{([\w.]*?(?:baseurl|baseuri|endpoint|host))\}(?=/)", raw, re.I)
+            if base and base[1] not in bases:
+                raw = raw[base.end():]
         path = _path(raw, bases, prefix)
         if path:
-            yield _Site("route" if route else "call", path, pos, method.upper())
+            authority = None
+            if not route:
+                base = re.match(r"^\$?\{(\w+)\}(?=/)", raw)
+                authority = _authority(bases.get(base[1], raw) if base else raw)
+            yield _Site("route" if route else "call", path, pos, method.upper(), authority=authority)
 
 
 # Только литералы в известных позициях API брокеров. Имена транспорта — часть
@@ -524,7 +558,7 @@ def _index(project: str, root: Path) -> _Index:
     return index
 
 
-def _walk(root, parent, prefix, index):
+def _walk(root, parent, prefix, index, visitor=None):
     # Не разыменовываем ссылки даже для классификации каталогов. openat
     # относительно открытого каталога защищает и от подмены.
     with os.scandir(parent) as entries:
@@ -534,11 +568,14 @@ def _walk(root, parent, prefix, index):
                 break
             name = entry.name
             rel = prefix + name
-            if name.startswith(".") or not name.isprintable() or _PRIVATE.search(name) or common.is_sensitive(rel):
+            template = (visitor and re.fullmatch(r"_?env[\w.-]*\.example", name, re.I)
+                        and not _PRIVATE.search(name.lstrip("_")[3:]))
+            if (name.startswith(".") or not name.isprintable() or common.is_sensitive(rel)
+                    or (_PRIVATE.search(name) and not template)):
                 continue
             try:
                 if entry.is_dir(follow_symlinks=False):
-                    if name.lower() in _SKIP or common.is_sensitive(rel + "/") or prefix.count("/") > 80:
+                    if template or name.lower() in _SKIP or common.is_sensitive(rel + "/") or prefix.count("/") > 80:
                         continue
                     if not any(p.startswith("!") for p in index.patterns) and common.is_ignored(rel + "/", index.patterns):
                         continue
@@ -548,9 +585,13 @@ def _walk(root, parent, prefix, index):
                         try:
                             os.stat(".git", dir_fd=child, follow_symlinks=False)
                         except FileNotFoundError:
-                            _walk(root, child, rel + "/", index)
+                            _walk(root, child, rel + "/", index, visitor)
                     finally:
                         os.close(child)
+                    continue
+                if visitor:
+                    if entry.is_file(follow_symlinks=False) and not common.is_ignored(rel, index.patterns):
+                        visitor(rel, parent, entry)
                     continue
                 if not _eligible(rel, index.patterns) or not entry.is_file(follow_symlinks=False):
                     continue

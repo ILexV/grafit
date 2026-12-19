@@ -206,6 +206,9 @@ def plan(name: str, root: Path, min_commits: int = 1, *, allow_chosen=True, mode
     stale = common.is_stale(f, min_commits) or ign or upgrade or f.get("reason") == "no_meta"
     code = f.get("code_changed")
     why = []
+    if f.get("docs_changed"):
+        stale = True
+        why.append(f"изменено документов: {len(f['docs_changed'])}")
     if meta.get("model"):
         from .index import _selected
         cfg = common.load_config() or {}

@@ -120,9 +120,12 @@ def test_publication_failure_restores_preexisting_files(home, monkeypatch):
     assert common.CONFIG_PATH.read_bytes() == old
 
 
-def test_old_index_migration_rebuilds_only_outdated_graphs(home, monkeypatch):
-    from grafit import refresh, index
+@pytest.mark.parametrize("versioned", [False, True])
+def test_old_index_migration_rebuilds_only_outdated_graphs(home, monkeypatch, versioned):
+    from grafit import cli, refresh, index
     root = project(home)
+    if versioned:
+        common.update_config(fastembed=cli.PINNED_FASTEMBED)
     (root / 'graphify-out').mkdir()
     graph = root / 'graphify-out/graph.json'
     graph.write_text('{}')
@@ -145,7 +148,8 @@ def test_old_index_migration_rebuilds_only_outdated_graphs(home, monkeypatch):
     run('migrate', '--apply')
     run('migrate', '--apply')
     assert len(calls) == 1
-    assert calls[0]['graph'] == 'demo' and calls[0]['no_snippets'] and calls[0]['no_cache']
+    assert calls[0]['graph'] == 'demo' and calls[0]['no_snippets']
+    assert calls[0]['no_cache'] is not versioned
     common.save_meta('demo', index_version=sources.INDEX_VERSION + 1)
     with pytest.raises(SystemExit, match='более новой'):
         run('migrate', '--apply')

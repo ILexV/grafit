@@ -80,7 +80,7 @@ class Job:
         self.stage = "preparing"
         self.done = self.total = self.initial = 0
         self.started = self.last = self.logged = time.monotonic()
-        self.resumed = self.reused_files = 0
+        self.resumed = self.reused_files = self.migrated = 0
 
     def _emit(self, state: str) -> None:
         now = self.last = time.monotonic()
@@ -94,7 +94,7 @@ class Job:
         common.atomic_json(self.path, dict(project=self.name, pid=os.getpid(), state=state,
             stage=self.stage, done=self.done, total=self.total, percent=percent,
             speed=round(rate, 3), eta=eta, updated=time.time(), resumed=self.resumed,
-            reused_files=self.reused_files), compact=True)
+            reused_files=self.reused_files, migrated=self.migrated), compact=True)
         if self.total and now - self.logged >= 10 and state == self.stage:
             self.logged = now
             left = f"{eta:g} с" if eta is not None else "—"
@@ -192,7 +192,8 @@ def _command(args):
     for row in status["indexing"]:
         eta = f"{row['eta']:g} с" if row["eta"] is not None else "—"
         print(f"{row['project']}: {row['state']} ({row['stage']}) {row['percent']}% "
-              f"{row['done']}/{row['total']}, {row['speed']:g}/с, осталось {eta}")
+              f"{row['done']}/{row['total']}, {row['speed']:g}/с, осталось {eta}"
+              + (f", перенесено векторов: {row['migrated']}" if row.get("migrated") else ""))
 
 
 def register(sub):

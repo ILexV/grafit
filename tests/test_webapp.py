@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import secrets
+import time
 
 import httpx
 import pytest
@@ -54,6 +55,8 @@ def test_scoped_api_blocks_other_projects_settings_and_workspace_drift(projects,
         assert _request(app, 'search', token=t['reader'], body=body).status_code == 403
     assert _request(app, 'pause', token=t['retail'], body={'paused': True}).status_code == 403
     assert _request(app, 'configure', token=t['retail'], body={'project': 'shop'}).status_code == 403
+    for role in ('reader', 'retail'):
+        assert _request(app, 'quality', token=t[role], body={'project': 'shop'}).status_code == 403
     assert _request(app, 'tasks', token=t['reader'], body={'project': 'shop'}).status_code == 403
     assert _request(app, 'events?after=-2', token=t['retail']).status_code == 400
     common.save_registry({'shop': str(projects['docs'])})
@@ -108,6 +111,120 @@ def test_ui_enforces_host_cookie_origin_and_preview(projects, monkeypatch):
             assert common.load_config() == {'model': 'current', 'chosen_model': 'next', 'dim': 768}
             assert (await client.post(url, json=data)).status_code == 400
     asyncio.run(run())
+
+
+def test_quality_filters_metrics_checks_real_files_and_separates_declared_from_observed(projects, monkeypatch):
+    from grafit import mcp_server, reports
+    from grafit._role_access import record
+    from tests.test_insights import _Graph, _git
+
+    root = projects['shop']
+    _git(root, 'init', '-q')
+    (root / 'new.py').write_text('def new(): pass\n')
+    (root / '.mcp.json').write_text(json.dumps({'mcpServers': {
+        'grafit': {'command': 'grafit', 'args': ['mcp']}, 'other': {'command': 'private-command'}}}))
+    agents = root / '.claude' / 'agents'
+    agents.mkdir(parents=True)
+    (agents / 'dev.md').write_text('---\nname: dev\ntools: Read, mcp__grafit__grafit_search\n---\n')
+    common.save_meta('shop', root=str(root), short='a342', source_sha='missing', nodes=3, edges=2)
+    search = {'tool': 'grafit_search', 'project': 'shop', 'ms': 120, 'ok': True,
+              'timings_ms': {'queue': 20, 'db': 100}}
+    usage = [search, dict(search, ok=False, error_code='timeout', ms=900),
+             dict(search, project='docs', ms=5000), dict(search, project='shop,docs', ms=8000)]
+    (common.HOME / 'usage.jsonl').write_text('\n'.join(map(json.dumps, usage)) + '\n')
+    monkeypatch.setenv('GRAFIT_USAGE_LOG', '1')
+    reports.feedback('shop', 'private-question', 'private-node', True)
+    reports.feedback('docs', 'unrelated', 'private-node', False)
+    signals = common.HOME / 'signals'
+    signals.mkdir()
+    votes = [{'pair': 'private-pair', 'project': 'shop', 'duplicate': False},
+             {'pair': 'other', 'project': 'docs', 'duplicate': True}]
+    (signals / 'duplicates.jsonl').write_text('\n'.join(map(json.dumps, votes)))
+    graph = _Graph(answers={'DISTINCT n.source_file': [('config.py',)]})
+    monkeypatch.setattr(mcp_server, '_workspace_graphs', lambda roots, *, required: {'shop': graph})
+    app = webapp.create_app(ui=web_service.Workspace('ui', ['shop']))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://localhost:6402') as client:
+            await client.get('/')
+            client.headers['X-Grafit'] = '1'
+            url = '/api/v1/quality'
+            for invalid in ({'project': 'docs'}, {'project': 'shop', 'projects': ['docs']}, {'project': '../shop'}):
+                assert (await client.post(url, json=invalid)).status_code == 403
+            result = await client.post(url, json={'project': 'shop'})
+            assert result.status_code == 200
+            data = result.json()
+            assert str(root) not in result.text and 'private-command' not in result.text
+            metrics = data['metrics']
+            assert metrics['calls'] == 2 and metrics['errors_by_tool']['grafit_search']['timeout'] == 1
+            assert metrics['latency']['grafit_search']['max_ms'] == 900
+            assert metrics['error_reasons']['timeout'] and metrics['latency']['grafit_search']['phases']['db']['p95_ms'] == 100
+            assert metrics['usefulness']['explicit']['share'] == 1
+            assert metrics['usefulness']['duplicates']['share'] == 1
+            assert 'private-node' not in result.text and 'private-pair' not in result.text
+            index = data['index']
+            assert index['availability'] == 'loaded' and index['stale']
+            assert index['coverage']['indexed'] == 1 and index['coverage']['missing'] >= 1
+            role = next(row for row in data['roles'] if row['client'] == 'claude' and row['role'] == 'dev')
+            assert role['config'] == 'configured' and role['runtime'] == 'unverified'
+            evidence = common.HOME / 'evidence.json'
+            evidence.write_text(json.dumps({'client': 'claude', 'role': 'dev', 'session': 'private-session',
+                                            'root': str(root), 'tools': ['mcp__grafit__grafit_search'],
+                                            'complete': True, 'observed_at': time.time()}))
+            record(root, 'claude', 'dev', 'private-session', evidence)
+            observed = await client.post(url, json={'project': 'shop'})
+            role = next(row for row in observed.json()['roles'] if row['client'] == 'claude' and row['role'] == 'dev')
+            assert role['runtime'] == 'verified' and role['available'] == 1 and 'private-session' not in observed.text
+    asyncio.run(run())
+
+
+def test_quality_retains_local_data_during_database_outage(projects, monkeypatch):
+    from grafit import mcp_server
+    from redis.exceptions import ConnectionError
+
+    def offline(roots, *, required):
+        raise ConnectionError('private-host')
+    monkeypatch.setattr(mcp_server, '_workspace_graphs', offline)
+    report = web_service.Workspace('ui', ['shop']).dispatch('POST', 'quality', {'project': 'shop'}, 'local')
+    assert report['index']['availability'] == 'unavailable' and report['index']['coverage'] is None
+    assert report['metrics']['calls'] == 0 and 'private-host' not in json.dumps(report)
+
+
+def test_graph_alias_outside_grant_cannot_substitute_missing_index(projects, monkeypatch):
+    from types import SimpleNamespace
+    registry = common.load_registry()
+    common.save_registry({**registry, 'alias': registry['shop']})
+    db = SimpleNamespace(connection=SimpleNamespace(execute_command=lambda command: ['alias']))
+    monkeypatch.setattr(common, 'connect', lambda host, port: db)
+    workspace = web_service.Workspace('ui', ['shop'])
+    quality = workspace.dispatch('POST', 'quality', {'project': 'shop'}, 'local')
+    assert quality['index']['availability'] == 'missing'
+    with pytest.raises(ValueError):
+        workspace.dispatch('POST', 'flow', {'project': 'shop', 'source': 'widget'}, 'read')
+
+
+def test_configure_cannot_apply_or_reuse_preview_after_task_appears(projects):
+    root = projects['shop']
+    workspace = web_service.Workspace('ui', ['shop'])
+    params = {'project': 'shop', 'client': 'claude', 'include': True}
+    preview = workspace.dispatch('POST', 'configure', params, 'local')
+    assert preview['changed'] and not preview['blocked']
+    tasks = root / '.opencode' / 'tasks'
+    tasks.mkdir(parents=True)
+    active = tasks / '.active.json'
+    active.write_text('{"task":"demo"}')
+    apply = dict(params, apply=True)
+    blocked = workspace.dispatch('POST', 'configure', apply, 'local')
+    assert blocked['blocked'] and not blocked['deferred']
+    assert not (root / 'CLAUDE.md').exists() and not (root / '.mcp.json').exists()
+    active.unlink()
+    with pytest.raises(ValueError, match='предпросмотр'):
+        workspace.dispatch('POST', 'configure', apply, 'local')
+    workspace.dispatch('POST', 'configure', params, 'local')
+    with pytest.raises(ValueError, match='предпросмотр'):
+        workspace.dispatch('POST', 'configure', dict(apply, include=False), 'local')
+    workspace.dispatch('POST', 'configure', apply, 'local')
+    assert (root / '.grafit' / 'CLAUDE.md').is_file() and '@' in (root / 'CLAUDE.md').read_text()
 
 
 def test_static_analysis_never_crosses_grant_or_returns_config_values(projects, tmp_path):

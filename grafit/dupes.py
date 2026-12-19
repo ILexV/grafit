@@ -19,7 +19,7 @@
 """
 from __future__ import annotations
 import re
-from . import common, nav, ranking
+from . import common, deadline, extractors, nav, ranking
 
 # Столбцы узла-кандидата (порядок фиксирован — на него опираются форматтеры/фильтры).
 _COLS = "node.id, node.label, node.file_type, node.source_file, node.source_location, node.text"
@@ -49,10 +49,8 @@ def is_noise_label(label: str | None) -> bool:
     return nav._norm(label) in _FRAMEWORK_METHODS
 
 
-# Не-исходные файлы: PackageReference из .csproj/.props, конфиги, скрипты, доки. Их узлы
-# (имя пакета, ключ конфига) кучно «дублируются» между проектами — это не код для рефакторинга.
-_NONSOURCE_EXT = (".csproj", ".props", ".sln", ".json", ".xml", ".yml", ".yaml",
-                  ".md", ".txt", ".sh", ".env", ".config", ".lock")
+# Имена пакетов из .csproj и ключи JSON — не реализации.
+_NONSOURCE_EXT = (".csproj", ".props", ".sln", ".json", ".xml", ".txt", ".env", ".config", ".lock")
 # Расширения исходников: узел, чьё ИМЯ оканчивается на них, — это файл-узел, а не символ.
 _SOURCE_EXT = tuple("." + e for e in (common._FRONT_EXT | common._BACK_EXT))
 
@@ -64,6 +62,8 @@ def is_symbol_node(label: str | None, sf: str | None) -> bool:
     символ, а узлы из .csproj/.json — это пакеты/ключи, не код. Оба режима фильтруют их."""
     if not label:
         return False
+    if sf and extractors.language(sf):
+        return label not in (sf, sf.rsplit("/", 1)[-1])
     s = (sf or "").lower()
     if s.endswith(_NONSOURCE_EXT):
         return False
@@ -313,7 +313,7 @@ def node_text(graph, node_id: str) -> str:
 
 def nearest(graph, qvec, k: int):
     """top-k узлов по вектору: строки (id, label, ft, sf, loc, text, dist), ближние первыми."""
-    return graph.query(_NEIGHBORS_Q, params={"k": int(k), "q": qvec}).result_set
+    return common.vector_rows(graph, _NEIGHBORS_Q, {"k": int(k), "q": qvec})
 
 
 def _linked_ids(graph, node_id: str) -> set:
@@ -342,6 +342,11 @@ def auto_kind(sf: str | None) -> str:
     служебный/прочий код — во всём коде."""
     if common.is_test_path(sf):
         return "tests"
+    language = extractors.language(sf)
+    if language == "Markdown":
+        return "docs"
+    if language and extractors.automation(sf):
+        return "automation"
     return "prod" if common.kind_matches(sf, "code", "prod") else "code"
 
 
@@ -401,7 +406,7 @@ def _filter_near(graph, qvec, self_id, self_label, self_sf, linked, k, kind,
     for nid, label, ft, sf, loc, text, dist in rows:
         if nid == self_id or nid in linked or nid in frag or nid in contract:
             continue
-        if is_noise_label(label) or not is_symbol_node(label, sf):
+        if common.is_sensitive(sf) or is_noise_label(label) or not is_symbol_node(label, sf):
             continue
         if sf and sf == self_sf:                    # co-location в одном файле — не клон
             continue
@@ -425,6 +430,17 @@ def worktree_text(root, sf: str, symbol: str, cache=None, line: int | None = Non
     lines = common._file_lines(root, sf, cache)
     if not lines:
         return None
+    if extractors.language(sf):
+        key = ("symbols", sf)
+        if key not in cache:
+            cache[key] = extractors.symbols(sf, "\n".join(lines))
+        match = next((s for s in cache[key] if s.name in (symbol, nav._bare(symbol))
+                      and (line is None or line == s.line)), None)
+        if not match:
+            return None
+        node = match.node(sf)
+        return {"label": match.name, "sf": sf, "loc": f"L{match.line}",
+                "text": common.node_texts(node, {}, root=root, cache=cache)[1]}
     if line is None:
         bare = nav._bare(symbol)
         rx = re.compile(rf"(?<![\w$]){re.escape(bare)}(?![\w$])")
@@ -466,8 +482,9 @@ def _shape(text):
             names[name] = f"v{len(names)}"
         return names[name]
 
-    return shingles(re.sub(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`[^`]*`|[a-zA-Z_]\w*""",
-                           replace, text))
+    normalized = re.sub(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`[^`]*`|[a-zA-Z_]\w*""",
+                        replace, text)
+    return shingles(re.sub(r"\b(\d+)", r"number\1", normalized))
 
 
 def _similar_result(rows, anchor, threshold, k, kind, reranker):
@@ -477,19 +494,20 @@ def _similar_result(rows, anchor, threshold, k, kind, reranker):
     rows, copies = _collapse_rows(rows)
     close, far = split_near(rows, threshold, len(rows))
     code = code_part(anchor["label"], anchor["sf"], anchor["text"])
+    from ._similarity import features
     ash = shingles(code)
-    shape = None
+    anchor_features = features(anchor["label"], "." + (anchor["sf"] or "").rsplit(".", 1)[-1], code[:4096])
     dup, near = [], []
     for row in close:
         body = code_part(row[1], row[3], row[5])
         bsh = shingles(body)
         j = jaccard(ash, bsh)
-        if j < .08 and min(len(ash), len(bsh)) >= 5:
-            if shape is None:
-                shape = _shape(code)
-            if jaccard(shape, _shape(body)) < .5:
-                near.append((*row, j))
-                continue
+        candidate = features(row[1], "." + (row[3] or "").rsplit(".", 1)[-1], body[:4096])
+        if (anchor_features.idiom or candidate.idiom or
+                (j < .08 and min(len(ash), len(bsh)) >= 5
+                 and jaccard(anchor_features.shape, candidate.shape) < .5)):
+            near.append((*row, j))
+            continue
         dup.append((*row, j))
         if len(dup) == k:
             break
@@ -654,6 +672,13 @@ def _rerank_filter(reranker, pairs: dict, meta: dict, keep_ratio: float = 0.75) 
 # --- форматтеры (строко-строители; шапку свежести добавляет вызывающий) ------------
 
 def _snip(root, sf, loc, cache):
+    if root and extractors.language(sf):
+        key = ("symbols", sf)
+        if key not in cache:
+            lines = common._file_lines(root, sf, cache)
+            cache[key] = extractors.symbols(sf, "\n".join(lines or ()))
+        if any(s.no_snippet for s in cache[key]):
+            return []
     return [f"    │ {ln}" for ln in
             common.read_snippet(root, sf, loc, window=2, max_chars=200, cache=cache).splitlines()] \
         if root else []
@@ -762,9 +787,16 @@ def similar_file(graph, anchors, embed_passages, k: int = 3, threshold: float = 
     anchors = anchors[:FILE_MAX_DECLS]
     if not anchors:
         return []
-    vecs = embed_passages([a["text"] for a in anchors])
-    return [(a, similar_to_text(graph, v, a, k=k, threshold=threshold, kind=kind))
-            for a, v in zip(anchors, vecs)]
+    pairs = []
+    try:
+        deadline.remaining()
+        vecs = embed_passages([a["text"] for a in anchors])
+        for a, v in zip(anchors, vecs, strict=True):
+            deadline.remaining()
+            pairs.append((a, similar_to_text(graph, v, a, k=k, threshold=threshold, kind=kind)))
+    except TimeoutError:
+        return pairs
+    return pairs
 
 
 def format_similar_file(graph, name: str, root, sf: str, embed_passages, base: str | None = "HEAD",
@@ -777,7 +809,7 @@ def format_similar_file(graph, name: str, root, sf: str, embed_passages, base: s
     if total == 0:
         from . import decls
         why = ("объявлений функций/классов не найдено" if decls.supported(sf)
-               else "язык не поддержан (TS/JS, C#, Python)")
+               else "язык не поддержан")
         return [f"[{name}] {sf}: {why} — проверь grafit_similar(symbol=…, file=…) или "
                 f"grafit_find_existing"]
     if not anchors:
@@ -809,7 +841,9 @@ def format_similar_file(graph, name: str, root, sf: str, embed_passages, base: s
                    f"ближайший): " + ", ".join(clean))
         out.append("  это НЕ значит, что дублей нет: дубль другой формы лежит за порогом — для "
                    "новой логики спроси grafit_find_existing(\"что делает, словами\")")
-    if cut:
+    if len(pairs) < min(len(anchors), FILE_MAX_DECLS):
+        out.append(f"\n⚠ частичный ответ: исчерпан бюджет времени; не проверено: {len(anchors) - len(pairs)}")
+    elif cut:
         out.append(f"\n⚠ проверены первые {FILE_MAX_DECLS} объявлений — остальные: symbol=…")
     return out
 

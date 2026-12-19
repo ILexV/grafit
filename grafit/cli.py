@@ -137,13 +137,6 @@ def _claude_hook(args):
     sys.exit(claude_hook.main())
 
 
-def _list(args):
-    reg = common.load_registry()
-    print("Графы проектов в FalkorDB:")
-    for g in sorted(common.list_graphs(args.host, args.port)):
-        print(f"  • {g:30} {reg.get(g, '(нет в реестре)')}")
-
-
 def _status(args):
     if args.all:
         names = sorted(common.load_meta().keys()) or sorted(common.list_graphs(args.host, args.port))
@@ -340,6 +333,8 @@ def _mcp(args):
 
 def main():
     ap = argparse.ArgumentParser(prog="grafit", description="Code knowledge-graph + семантический поиск")
+    from . import __version__, inventory
+    ap.add_argument("--version", action="version", version="%(prog)s " + __version__)
     ap.add_argument("--host", default="localhost")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -408,7 +403,9 @@ def main():
                                             "объявлений; stdin — JSON события")
     p.set_defaults(fn=_claude_hook)
 
-    p = sub.add_parser("list", help="графы проектов"); p.set_defaults(fn=_list)
+    p = sub.add_parser("list", help="графы проектов")
+    inventory.add_list_args(p)
+    p.set_defaults(fn=inventory.list_projects)
 
     p = sub.add_parser("status", help="свежесть графа (на каком коммите построен, отстал ли от HEAD)")
     p.add_argument("--graph", default=None, help="имя графа (по умолч. из cwd)")
@@ -418,7 +415,7 @@ def main():
     p = sub.add_parser("query", help="семантический поиск по коду")
     p.add_argument("question")
     p.add_argument("-k", type=int, default=8); p.add_argument("--neighbors", type=int, default=6)
-    p.add_argument("--kind", choices=["all", "code", "tests", "docs", "prod", "frontend", "backend"],
+    p.add_argument("--kind", choices=["all", "code", "tests", "docs", "prod", "frontend", "backend", "automation"],
                    default="all",
                    help="фильтр узлов: code|tests|docs|prod|frontend|backend "
                         "(prod=код без тестов/миграций/генерёнки; frontend/backend=код по слою)")
@@ -463,7 +460,7 @@ def main():
     p.add_argument("-k", type=int, default=8)
     p.add_argument("--threshold", type=float, default=0.10, help="макс. косинусная дистанция (0=идентично)")
     p.add_argument("--kind", choices=["auto", "all", "code", "tests", "docs", "prod", "frontend",
-                                      "backend"], default="auto",
+                                      "backend", "automation"], default="auto",
                    help="auto: prod для продуктового символа, tests — для теста")
     p.add_argument("--snippet", action="store_true", help="строки исходника у кандидатов")
     p.add_argument("--rerank", action="store_true", help="кросс-энкодер вторым проходом")
@@ -472,7 +469,7 @@ def main():
 
     p = sub.add_parser("dupes", help="глобальный скан дубликатов по проекту (кластеры)")
     p.add_argument("--graph", default=None)
-    p.add_argument("--kind", choices=["all", "code", "tests", "docs", "prod", "frontend", "backend"],
+    p.add_argument("--kind", choices=["all", "code", "tests", "docs", "prod", "frontend", "backend", "automation"],
                    default="prod")
     p.add_argument("--threshold", type=float, default=0.06, help="макс. косинусная дистанция пары")
     p.add_argument("--topk", type=int, default=4, help="соседей на узел при скане")
@@ -514,8 +511,10 @@ def main():
 
     # Keep the stdio entry point independent of installer, GPU and HTTP dependencies.
     if sys.argv[1:] != ["mcp"]:
-        from . import hardware, installer, maintenance, pipeline, webapp
-        for module in (hardware, installer, maintenance, pipeline, webapp):
+        from . import (adapters, analytics, changes, doc_checks, hardware, installer,
+                       interfaces, maintenance, pipeline, readiness, webapp)
+        for module in (hardware, installer, maintenance, pipeline, webapp, inventory,
+                       adapters, analytics, changes, doc_checks, interfaces, readiness):
             module.register(sub)
     args = ap.parse_args()
     try:

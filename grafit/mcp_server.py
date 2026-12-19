@@ -12,7 +12,8 @@ GRAFIT_MCP_REFRESH=0 — не запускать фоновый `grafit refresh`
 from __future__ import annotations
 import contextvars, functools, json, os, re, sys, time
 from pathlib import Path
-from . import assist, common, contracts, dupes, flow, insights, nav, reports, search, telemetry
+from redis.exceptions import ConnectionError as DatabaseUnavailable, TimeoutError as DatabaseTimeout
+from . import assist, common, contracts, deadline, dupes, flow, insights, nav, reports, search, telemetry
 
 HOST = os.environ.get("GRAFIT_HOST", "localhost")
 PORT = int(os.environ.get("GRAFIT_PORT", "6399"))
@@ -36,12 +37,17 @@ def _embed(question: str):
     return search.embed_query(model, cfg, question), cfg
 
 
+class MissingGraph(ValueError):
+    code = "graph_missing"
+
+
 def _graph(project: str | None):
     name = common.graph_name(project or None)
     _stat_set(project=name)
-    db = common.connect(HOST, PORT)
-    if name not in db.connection.execute_command("GRAPH.LIST"):
-        raise ValueError(f"Граф '{name}' не загружен. Проверь grafit_list_projects или выполни grafit load.")
+    with telemetry.phase("db"):
+        db = common.connect(HOST, PORT)
+        if name not in db.connection.execute_command("GRAPH.LIST"):
+            raise MissingGraph(f"graph_missing: граф '{name}' не загружен. Проверь grafit_list_projects или выполни grafit load.")
     common.use_layers(name)
     return db.select_graph(name), name
 
@@ -166,12 +172,15 @@ def _logged(fn):
         tok = _STAT.set(st)
         t0 = time.monotonic()
         q = next((kw[k] for k in ("question", "description", "symbol", "source") if isinstance(kw.get(k), str)), None)
-        ok = True
+        error = out = None
         try:
-            out = fn(*args, **kw)
-            return out
-        except Exception:
-            ok = False
+            with telemetry.capture() as timing:
+                out = fn(*args, **kw)
+                return out
+        except Exception as exc:
+            error = exc
+            if telemetry.error_code(exc) == "undefined_attribute":
+                raise RuntimeError(f"undefined_attribute: {fn.__name__}: проверь версию и поля графа через grafit doctor") from exc
             raise
         finally:
             _STAT.reset(tok)
@@ -181,8 +190,10 @@ def _logged(fn):
                     project = common.graph_name(kw["project"])
                 _log_usage({"ts": common.now_iso(), "tool": fn.__name__, "project": project,
                             "ms": int((time.monotonic() - t0) * 1000), "n": st.get("n"),
-                            "q_len": len(q) if q is not None else None, "ok": ok,
-                            **telemetry.annotate(project, fn.__name__, q)})
+                            "q_len": len(q) if q is not None else None, "ok": error is None and not st.get("error_code"),
+                            **({"error_code": st["error_code"]} if st.get("error_code") else {}),
+                            **timing.fields(), **telemetry.annotate(project, fn.__name__, q,
+                                                                   error=error, result=out)})
     return wrapper
 
 
@@ -205,6 +216,19 @@ _PROFILES = {
 for _profile in ("planner", "implementer", "reviewer", "orchestrator"):
     _PROFILES[_profile].add("architecture_check")
 _PROFILES["reviewer"].add("assess")
+_PROFILES["tester"].add("architecture_check")
+_PROFILES["orchestrator"].add("interfaces")
+for _profile in ("implementer", "reviewer", "tester"):
+    _PROFILES[_profile].add("check_changes")
+_SHARED_ROLES = {"backend": "implementer", "frontend": "implementer", "mobile": "implementer", "docs": "docs-updater",
+                 "test-generator": "tester", "acceptance-tester": "tester", "e2e-tester": "tester",
+                 "qa": "reviewer", "plan-reviewer": "planner", "code-mapper": "planner",
+                 "researcher": "planner", "security-reviewer": "reviewer", "migration-reviewer": "reviewer",
+                 "acceptance-reviewer": "reviewer", "build-stabilizer": "implementer", "stabilizer": "implementer"}
+_PROFILES["docs-updater"] = _SHARED | {"architecture_check", "review_diff", "data_flow"}
+for _tools in _PROFILES.values():
+    _tools.add("handoff")
+RARE_TOOLS.add("grafit_interfaces")
 _TOOLS = {}
 
 
@@ -214,6 +238,7 @@ def tool_enabled(name: str, spec: str | None = None) -> bool:
         return True
     if spec == "core":
         return name not in RARE_TOOLS
+    spec = _SHARED_ROLES.get(spec, spec)
     if spec in _PROFILES:
         return name.removeprefix("grafit_") in _PROFILES[spec]
     wanted = {w.strip() for w in spec.split(",") if w.strip()}
@@ -252,8 +277,9 @@ RU/EN, опечатки, другое название).
   «где проверяется доступ к филиалу» → классы/методы с path:line. grep — для известной строки.
 • Перед правкой/удалением символа — grafit_impact (кто использует, в т.ч. непрямо) и
   grafit_tests (какие тесты заденет).
-• Написал новый символ — grafit_similar(symbol, file=путь) И grafit_find_existing(«что он делает»):
-  similar сравнивает форму кода и не видит дубль, написанный иначе; find_existing ищет по назначению.
+• Для новых символов — grafit_check_changes: рабочее дерево, новые файлы, форма и назначение.
+  Смотри пропуски и partial. Для точечного сравнения — grafit_similar(symbol, file=путь).
+  Стыки проектов — grafit_interfaces. Краткая сводка по проекту — grafit_handoff.
 
 score — близость 0..1, шкала сжата (0.80–0.87 бывает и у случайных узлов). «Сильное» — лучший
 кандидат выделяется из фона; «слабое» — кандидаты не выделяются, проверь их чтением.
@@ -327,9 +353,10 @@ def _lookup(question, project, projects, k, kind, offset, snippet, neighbors, **
     from . import discovery, signals
     if not question.strip() or not 1 <= k <= 100 or not 0 <= offset <= 1000 or not 0 <= neighbors <= 50:
         raise ValueError("Нужен запрос; k: 1…100, offset: 0…1000, neighbors: 0…50")
-    if kind not in ("prod", "code", "tests", "docs", "backend", "frontend", "all"):
+    if kind not in ("prod", "code", "tests", "docs", "backend", "frontend", "automation", "all"):
         raise ValueError(f"Неизвестный kind: {kind}")
-    scope = _scope(project, projects)
+    from . import inventory
+    scope = inventory.search_scope(_scope(project, projects), include_temporary=options.pop("include_temporary", False))
     cfg = common.load_config() or {}
 
     @functools.lru_cache(maxsize=8)
@@ -367,7 +394,7 @@ def _lookup(question, project, projects, k, kind, offset, snippet, neighbors, **
         result["next_offset"] = None
         result["truncated"] = True
     for name in graphs:
-        signals.observe(name, question, result["items"])
+        signals.observe(name, question, result["items"], kind=kind)
     cache = {}
     for item in result["items"]:
         name = item["project"]
@@ -429,14 +456,15 @@ def grafit_search(question: str, k: int = 8, project: str = "", kind: str = "pro
                   snippet: bool = False, neighbors: int = 3, output: str = "text",
                   offset: int = 0, projects: list[str] | None = None,
                   exclude: list[str] | None = None, rewrite: bool = True,
-                  rerank: str = "auto", language: str = "") -> str:
+                  rerank: str = "auto", language: str = "", include_temporary: bool = False) -> str:
     """Где реализовано X — «где проверяется доступ к филиалу». Текст, имя, ошибка или stack trace.
-    kind: prod|code|tests|docs|frontend|backend|all. exclude — слои или пути. output: text|compact|json.
+    kind: prod|code|tests|docs|frontend|backend|automation|all. exclude — слои или пути. output: text|compact|json.
     projects: до 8 графов вместо project. offset,k — страница. rewrite — переформулировать слабый запрос.
     rerank: auto|off|on. Пусто ≠ кода нет."""
     result = _lookup(question, project, projects, k, kind, offset,
                      snippet and output != "compact", 0 if output == "compact" else neighbors,
-                     exclude=exclude or (), rewrite=rewrite, rerank=rerank, language=language)
+                     exclude=exclude or (), rewrite=rewrite, rerank=rerank, language=language,
+                     include_temporary=include_temporary)
     return _present(result, question, kind, output)
 
 
@@ -444,13 +472,15 @@ def grafit_search(question: str, k: int = 8, project: str = "", kind: str = "pro
 def grafit_find_existing(description: str, k: int = 8, project: str = "", kind: str = "auto",
                          file: str = "", output: str = "text", offset: int = 0,
                          projects: list[str] | None = None, exclude: list[str] | None = None,
-                         rewrite: bool = True, rerank: str = "auto", language: str = "") -> str:
+                         rewrite: bool = True, rerank: str = "auto", language: str = "",
+                         include_temporary: bool = False) -> str:
     """Перед написанием кода найди реализацию по назначению и ключевым словам по-английски. file — куда пишешь код:
     kind=auto подберёт область. output: text|compact|json. projects — явный список графов."""
     if kind == "auto":
         kind = dupes.auto_kind(file) if file else "prod"
     result = _lookup(description, project, projects, k, kind, offset, output != "compact", 0,
-                     exclude=exclude or (), rewrite=rewrite, rerank=rerank, language=language)
+                     exclude=exclude or (), rewrite=rewrite, rerank=rerank, language=language,
+                     include_temporary=include_temporary)
     return _present(result, description, kind, output, existing=True)
 
 
@@ -578,19 +608,47 @@ def grafit_trace(source: str, project: str = "", max_hops: int = 4, target: str 
 @_tool
 def grafit_similar(symbol: str = "", project: str = "", file: str = "", base: str = "", k: int = 8,
                    threshold: float = 0.10, kind: str = "auto", rerank: bool = False,
-                   snippet: bool = True, output: str = "text") -> str:
+                   snippet: bool = True, output: str = "text", budget_ms: int = 10000) -> str:
     """Не дублирует ли код уже существующий — near-duplicate по телу (код→код).
     file=путь — читается РАБОЧЕЕ ДЕРЕВО (символа может не быть в графе). file без symbol —
     все объявления файла; base="HEAD" (или ветка) — только новые/изменённые в diff.
-    Выдача: вероятные дубли dist≤threshold + ближайшие за порогом. Пусто ≠ дублей нет:
-    дубль другой формы similar не видит — зови grafit_find_existing. kind=auto: prod/tests."""
+    Для всего diff и проверки назначения — grafit_check_changes. budget_ms: бюджет запроса.
+    Пустой или частичный ответ не исключает дубли. kind=auto: prod/tests."""
+    try:
+        with deadline.limit(budget_ms):
+            return _similar(symbol, project, file, base, k, threshold, kind, rerank, snippet, output)
+    except (ConnectionError, DatabaseUnavailable):
+        telemetry.degrade("unavailable")
+        return _incomplete(output, "unavailable", "Проверь grafit-embed и подключение к графу")
+    except (TimeoutError, DatabaseTimeout):
+        telemetry.degrade("timeout")
+        return _incomplete(output, "timeout", "Исчерпан бюджет времени; уменьши область проверки")
+
+
+def _incomplete(output, code, message):
+    _stat_set(n=0, error_code=code)
+    if output in ("json", "compact"):
+        return reports.compact({"items": [], "partial": True, "code": code, "message": message})
+    return f"[{code}] Проверка неполна: {message}"
+
+
+def _similar(symbol, project, file, base, k, threshold, kind, rerank, snippet, output):
+    from . import decls
+    if not symbol and not file:
+        raise ValueError("Нужен symbol или file")
+    if file and not decls.supported(file):
+        _stat_set(project=common.graph_name(project or None))
+        return _incomplete(output, "unsupported_language", "язык не поддержан; сравни вручную или через grafit_find_existing")
     g, name = _graph(project or None)
     reranker = search.get_reranker(threads=THREADS)[0] if rerank else None
     root = _root(name)
     rel = (os.path.relpath(os.path.abspath(file), root) if os.path.isabs(file) else file) if file else ""
-    if file and not common.source_path(root, rel):
-        raise ValueError("Файл вне доступной области проекта")
     if file:
+        path = common.source_path(root, rel)
+        if not path:
+            raise ValueError("Файл вне доступной области проекта")
+        if not path.is_file():
+            return _incomplete(output, "file_missing", "Файл не найден в рабочем дереве")
         common.check_vectors(name, common.load_config() or {}, common.load_meta().get(name) or {})
     if base.startswith("-"):
         raise ValueError("Ожидается git-ревизия")
@@ -609,25 +667,31 @@ def grafit_similar(symbol: str = "", project: str = "", file: str = "", base: st
                 results = dupes.similar_file(g, anchors, lambda ts: _embed_passages(ts)[0],
                                              k=k, threshold=threshold, kind=kind)
             truncated = len(anchors) > dupes.FILE_MAX_DECLS
+            if symbol and not anchors:
+                return _incomplete(output, "symbol_missing", "Символ не найден в файле")
         else:
             match = dupes.similar(g, symbol, k, threshold, kind, reranker) if symbol else None
             results = [(match["resolved"], match)] if match else []
             truncated = False
+        if not file and not results:
+            return _incomplete(output, "symbol_missing", "Символ не найден в графе; для нового кода укажи file")
         items = [reports.similarity(a, r, output == "compact") for a, r in results]
-        return reports.compact({"project": name, "items": items, "truncated": truncated})
+        payload = {"project": name, "items": items, "truncated": truncated}
+        if file and len(items) < min(len(anchors), dupes.FILE_MAX_DECLS):
+            telemetry.degrade("timeout")
+            payload.update(partial=True, code="timeout", unchecked=len(anchors) - len(items))
+        _stat_set(n=len(items))
+        return reports.compact(payload)
     if file and not symbol:
         lines = dupes.format_similar_file(g, name, root, rel, lambda ts: _embed_passages(ts)[0],
                                           base=base or None, k=min(k, 3), threshold=threshold,
                                           kind=kind)
         _stat_set(n=sum(1 for ln in lines if ln.lstrip().startswith("≈")))
         return "\n".join([_fresh(name, project or None)] + lines)
-    if not symbol:
-        return "нужен symbol или file"
     if file:
         anchor = dupes.worktree_text(root, rel, symbol)
         if not anchor:
-            _stat_set(n=0)
-            return f"{_fresh(name, project or None)}\n[{name}] '{symbol}' не найден в {rel}"
+            return _incomplete(output, "symbol_missing", f"'{symbol}' не найден в {rel}")
         qvec, cfg = _embed_passage(anchor["text"])
         lines = dupes.format_similar_text(g, name, anchor, qvec, k=k, threshold=threshold,
                                           kind=kind, reranker=reranker,
@@ -643,7 +707,9 @@ def _embed_passages(texts: list[str]):
     """Векторы кода пачкой, как у узлов при индексации (e5: префикс 'passage: ')."""
     model, cfg = _configured()
     ts = [("passage: " + t) if cfg["is_e5"] else t for t in texts]
-    return [v.tolist() for v in model.embed(ts)], cfg
+    with telemetry.phase("embed"):
+        options = {"priority": "interactive"} if isinstance(model, common.RemoteEmbedder) else {}
+        return [v.tolist() for v in model.embed(ts, **options)], cfg
 
 
 def _embed_passage(text: str):
@@ -742,10 +808,23 @@ def grafit_review_diff(base: str = "HEAD", project: str = "", mode: str = "workt
     """Ревью worktree, staged, commit (base), range (base→head), branch (от merge-base).
     Изменения зависимостей, циклы, сигнатуры и тесты. scope и spec — относительные пути
     к маскам и ТЗ. Следующая страница — next_offset."""
-    graph, name = _graph(project or None)
-    root = Path(_root(name))
+    name = common.graph_name(project or None)
+    _stat_set(project=name)
+    root = Path(_root(name)) if project else common.project_root()
+    registered = common.load_registry().get(name)
+    if not project and registered and Path(registered).resolve() != root:
+        raise ValueError("Имя графа занято другим рабочим деревом; укажи project явно")
+    reason = None
+    try:
+        graph, _ = _graph(name)
+    except (MissingGraph, DatabaseUnavailable, DatabaseTimeout) as exc:
+        graph, reason = None, telemetry.error_code(exc)
+        telemetry.degrade(reason)
     result = insights.review_diff(graph, root, base, mode=mode, head=head, project=name,
                                   offset=offset, limit=limit, scope=scope, spec=spec)
+    if reason:
+        return {"project": name, "freshness": "Анализ Git без графа; потребители и связанные тесты неполны",
+                "partial": True, "graph_error": reason, **result}
     return {"project": name, "freshness": _fresh(name, project or None), **result}
 
 
@@ -892,11 +971,12 @@ def _workspace(project, projects):
 def _workspace_graphs(roots, *, required):
     db = common.connect(HOST, PORT)
     available = set(db.connection.execute_command("GRAPH.LIST"))
-    registry = common.load_registry()
+    from . import workspace
+    bindings = workspace.graph_names(roots, available)
     graphs = {}
-    for name, root in roots.items():
-        graph = common.graph_name(name)
-        if graph in available and registry.get(graph) == str(root):
+    for name in roots:
+        graph = bindings.get(name)
+        if graph:
             graphs[name] = db.select_graph(graph)
         elif required:
             raise ValueError(f"Нет графа с подходящим путём для {name}")
@@ -1001,21 +1081,21 @@ def grafit_usage(project: str = "", projects: list[str] | None = None) -> dict:
 
 
 @_tool
-def grafit_orchestrate(projects: list[str], tasks: list[dict],
+def grafit_orchestrate(projects: list[str], tasks: list[dict] | None = None,
                        architecture: dict[str, dict[str, str]] | None = None,
-                       limit: int = 30, offline: bool = False) -> dict:
+                       limit: int = 30, offline: bool = False, active: bool = False) -> dict:
     """Оркестратору: пересечения, зависимости, влияние, дубли, индексы и схема. 1–8 проектов,
     до 32 задач {task, agent, project, files?: [путь], symbols?: [селектор], change?:
     edit|add|delete|rename|signature|read, depends_on?: [task]}. architecture: {проект: {путь: id узла}}.
-    offline=true — без БД, только файлы и контракты. Не изменяет задачи и репозитории."""
+    Без tasks импортирует активные задачи, active=true добавляет их к ручным. offline=true — без БД."""
     from . import orchestration
     if not projects:
         raise ValueError("Явно укажи проекты оркестратора")
     roots = _workspace("", projects)
     graphs = {} if offline else _workspace_graphs(roots, required=False)
-    result = orchestration.analyze(roots, graphs, tasks, architecture=architecture, limit=limit)
-    result["usage"] = telemetry.summary(USAGE_LOG, [common.graph_name(n) for n in roots],
-                                        {task["agent"] for task in tasks})
+    result = orchestration.analyze(roots, graphs, tasks, architecture=architecture, limit=limit, active=active)
+    names = [i["graph"] for i in result["indexes"].values() if i["graph"]]
+    result["usage"] = telemetry.summary(USAGE_LOG, names, {task["agent"] for task in result["tasks"]})
     return result
 
 
@@ -1053,6 +1133,42 @@ def grafit_confirm(confirmation_id: str, useful: bool, project: str = "") -> dic
     return signals.confirm(common.graph_name(project or None), confirmation_id, useful)
 
 
+@_tool
+def grafit_check_changes(project: str = "", base: str = "HEAD", include_untracked: bool = True,
+                         check_duplicates: bool = True, budget_ms: int = 5000, limit: int = 50,
+                         projects: list[str] | None = None) -> dict:
+    """Проверить символы рабочего diff, включая новые файлы, по форме и назначению.
+    projects вместо project — сравнение копий между 2–8 проектами. Проверь partial и пропуски."""
+    from . import changes
+    roots = _workspace(project, projects)
+    if projects:
+        return changes.compare_projects(roots, budget_ms=budget_ms, limit=limit)
+    from . import workspace
+    name, root = next(iter(roots.items()))
+    binding = workspace.graph_names(roots).get(name)
+    if not binding and (os.getenv("GRAFIT_WORKSPACE") or name in common.load_registry()):
+        raise MissingGraph("Для проекта нет однозначного графа с тем же корнем; уточни graph в workspace")
+    return changes.check_changes(root, binding or name, base=base, include_untracked=include_untracked,
+                                 check_duplicates=check_duplicates, budget_ms=budget_ms,
+                                 limit=limit, endpoint=(HOST, PORT))
+
+
+@_tool
+def grafit_interfaces(projects: list[str], limit: int = 50) -> dict:
+    """Сверить HTTP, ключи конфигурации и расхождения скриптов между указанными проектами."""
+    from . import interfaces
+    if len(set(projects)) < 2:
+        raise ValueError("Укажи минимум два проекта для сравнения")
+    return interfaces.audit(_workspace("", projects), limit=limit)
+
+
+@_tool
+def grafit_handoff(project: str = "") -> dict:
+    """Краткая сводка Grafit для передачи задачи без повторяющихся предупреждений."""
+    from . import analytics
+    name = common.graph_name(project or None)
+    _stat_set(project=name)
+    return analytics.handoff(name)
 @functools.lru_cache(maxsize=32)
 def _validated(fn):
     from pydantic import validate_call
@@ -1070,7 +1186,8 @@ def grafit_batch(calls: list[dict]) -> dict:
         name = "grafit_" + str(call.get("tool", "")).removeprefix("grafit_")
         args = call.get("arguments", {})
         if name not in _TOOLS or name == "grafit_batch" or name in WRITE_TOOLS or not isinstance(args, dict):
-            results.append({"tool": name, "error": "Недоступный инструмент или неверные arguments"})
+            results.append({"tool": name, "error": "Недоступный инструмент или неверные arguments",
+                            "code": "mcp_unavailable" if name not in _TOOLS else "invalid_input"})
             continue
         try:
             value = _validated(_TOOLS[name])(**args)
@@ -1079,7 +1196,7 @@ def grafit_batch(calls: list[dict]) -> dict:
             results.append({"tool": name, "result": value})
         except Exception as ex:
             # Граница независимого MCP-вызова: не прерывать оставшиеся запросы.
-            results.append({"tool": name, "error": str(ex)})
+            results.append({"tool": name, "error": str(ex), "code": telemetry.error_code(ex)})
     return {"results": results}
 
 

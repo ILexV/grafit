@@ -8,7 +8,7 @@ import json
 import os
 from pathlib import Path
 
-from . import common, nav, search
+from . import __version__, common, nav, search
 
 
 def confidence(rel: str) -> str:
@@ -190,12 +190,12 @@ def question_hash(question):
     return hashlib.sha256(' '.join(question.casefold().split()).encode()).hexdigest()
 
 
-def feedback_hashed(name, query_hash, node_id, useful):
+def feedback_hashed(name, query_hash, node_id, useful, *, reuse=False):
     """Одна и та же явная оценка при ручной разметке и подтверждении рекомендации."""
     if not node_id or len(node_id) > 1024 or type(useful) is not bool:
         raise ValueError('Нужен node_id из выдачи и булева оценка')
-    record = {'project': name, 'ts': common.now_iso(), 'useful': useful,
-              'query_hash': query_hash, 'node_id': node_id}
+    record = {'project': name, 'ts': common.now_iso(), 'useful': useful, 'grafit_version': __version__,
+              'query_hash': query_hash, 'node_id': node_id, 'source': 'reuse' if reuse else 'feedback'}
     common.HOME.mkdir(exist_ok=True, parents=True)
     fd = os.open(common.HOME / 'feedback.jsonl',
                  os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)

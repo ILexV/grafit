@@ -33,17 +33,14 @@ def log(*args) -> None:
 
 
 def project_root(start: Path | None = None) -> Path:
-    start = start or Path.cwd()
-    try:
-        top = subprocess.run(
-            ["git", "-C", str(start), "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, check=True,
-        ).stdout.strip()
-        if top:
-            return Path(top)
-    except Exception:
-        pass
-    return Path(start).resolve()
+    start = Path(start or Path.cwd()).resolve()
+    # Не наследуем GIT_DIR другого проекта из хука. .git бывает и файлом у worktree.
+    # Выбираем ближайшую границу: вложенный репозиторий не принадлежит графу родителя.
+    registered = set(load_registry().values())
+    for directory in (start, *start.parents):
+        if str(directory) in registered or (directory / ".git").exists():
+            return directory
+    return start
 
 
 def sanitize(name: str) -> str:
@@ -54,7 +51,12 @@ def sanitize(name: str) -> str:
 def graph_name(explicit: str | None = None, root: Path | None = None) -> str:
     if explicit:
         return sanitize(explicit)
-    return sanitize((root or project_root()).name)
+    root = root or project_root()
+    default = sanitize(root.name)
+    names = [name for name, path in load_registry().items() if path == str(root)]
+    if len(names) > 1 and default not in names:
+        raise ValueError("Для каталога есть несколько графов; укажи project явно")
+    return names[0] if len(names) == 1 else default
 
 
 def load_registry() -> dict:
@@ -363,8 +365,8 @@ def parse_ignore_line(raw: str) -> str:
 
 # Каталоги, которые grafit не заливает ни в одном проекте: черновики и состояние агентских
 # конвейеров (.scratch/ — тикеты/спеки, .autopilot/ — state.js, bundle.json, sql). Узлы оттуда
-# вытесняют продуктовый код из выдачи. Идут ПЕРЕД шаблонами проекта, поэтому `!.scratch/`
-# в .graphifyignore возвращает каталог. GRAFIT_DEFAULT_IGNORE — свой список через запятую
+# вытесняют продуктовый код. .scratch доступен лишь через task-index, не в общей базе.
+# GRAFIT_DEFAULT_IGNORE — свой список через запятую
 # (пустая строка — без умолчаний).
 DEFAULT_IGNORE = (".scratch/", ".autopilot/")
 
@@ -395,7 +397,8 @@ def load_ignore_patterns(root, defaults: bool = True) -> list[str]:
 def ignore_sha(patterns: list[str]) -> str:
     """Отпечаток набора шаблонов игнора: сменился — граф надо перезалить (узлы отфильтруются
     заново), даже если graph.json тот же."""
-    return hashlib.sha1("\n".join(patterns).encode("utf-8")).hexdigest()[:16]
+    flags = "\nautomation=1" if os.getenv("GRAFIT_AUTOMATION") == "1" else ""
+    return hashlib.sha1(("\n".join(patterns) + flags).encode("utf-8")).hexdigest()[:16]
 
 
 def _ignore_match(rel: str, pat: str) -> bool:
@@ -439,16 +442,23 @@ def is_ignored(rel: str, patterns: list[str]) -> bool:
 def node_ignored(root, sf: str | None, patterns: list[str]) -> bool:
     """Узел из файла под игнором? source_file в graph.json относительный (или абсолютный внутри
     корня). Узлы без файла (концепты, внешние пакеты) не трогаем."""
-    if not sf or not patterns:
+    if not sf:
         return False
+    from .extractors import automation
     rel = os.path.relpath(sf, root) if os.path.isabs(sf) else sf
+    normalized = "/" + rel.replace("\\", "/").casefold()
+    if ("/.scratch/" in normalized or "/.opencode/tasks/" in normalized
+            or (automation(rel) and os.getenv("GRAFIT_AUTOMATION") != "1")):
+        return True
     return not rel.startswith("..") and is_ignored(rel, patterns)
 
 
 def is_graph_code(rel: str, patterns: list[str]) -> bool:
     """Попадает ли файл в КОДОВУЮ часть графа (расширение кода и не в .graphifyignore)."""
-    return (not rel.startswith("graphify-out/") and Path(rel).suffix in CODE_EXTENSIONS
-            and not is_sensitive(rel) and not is_ignored(rel, patterns))
+    from .extractors import language
+    return (not rel.startswith("graphify-out/") and not is_sensitive(rel)
+            and (Path(rel).suffix in CODE_EXTENSIONS or language(rel) not in (None, "Markdown"))
+            and not node_ignored(".", rel, patterns))
 
 
 def changed_since(root, commit: str) -> list[str] | None:
@@ -639,10 +649,11 @@ class RemoteEmbedder:
     клиентских зависимостей. Возвращает numpy-массивы (нужен .tolist() в search).
     """
 
-    def __init__(self, url: str, model: str, timeout: float = 300.0):
+    def __init__(self, url: str, model: str, timeout: float = 300.0, *, version=None):
         self.url = url.rstrip("/")
         self.model = model
         self.timeout = timeout
+        self.version = version
 
     def embed(self, texts, batch_size: int = 64, parallel=None, *, priority="background", **_):
         """Индексация по умолчанию фоновая. Поиск передаёт priority='interactive'."""
@@ -650,17 +661,35 @@ class RemoteEmbedder:
         import urllib.request
 
         import numpy as np
+        from . import deadline, offline, telemetry
+        from urllib.error import HTTPError, URLError
         texts = list(texts)
         for i in range(0, len(texts), batch_size):
             chunk = texts[i:i + batch_size]
-            payload = _json.dumps({"texts": chunk, "batch_size": batch_size,
-                                   "priority": priority}).encode("utf-8")
+            timeout = min(self.timeout, deadline.remaining() or self.timeout)
+            payload = _json.dumps({"texts": chunk, "batch_size": batch_size, "priority": priority,
+                                   "timeout_ms": max(1, int(timeout * 1000))}).encode("utf-8")
             req = urllib.request.Request(
                 self.url + "/embed", data=payload,
                 headers={"Content-Type": "application/json"})
-            from . import offline
-            with offline.open_http(req, timeout=self.timeout) as r:
-                data = _json.loads(r.read())
+            try:
+                with telemetry.phase("embed"), offline.open_http(req, timeout=timeout) as r:
+                    data = _json.loads(r.read())
+                    if data.get("queue_ms"):
+                        telemetry.add_ms("queue", data["queue_ms"])
+            except HTTPError as exc:
+                if exc.code in (408, 504):
+                    raise TimeoutError("Истёк бюджет сервиса эмбеддингов") from exc
+                raise
+            except URLError as exc:
+                if isinstance(exc.reason, TimeoutError):
+                    raise TimeoutError("Таймаут подключения к сервису эмбеддингов") from exc
+                raise
+            if (data.get("model", self.model) != self.model or
+                    (self.version and data.get("fastembed", self.version) != self.version)):
+                raise RuntimeError("Сервис сменил модель или версию fastembed во время запроса")
+            if len(data["embeddings"]) != len(chunk):
+                raise RuntimeError("Неполный ответ сервиса эмбеддингов")
             for v in data["embeddings"]:
                 yield np.asarray(v, dtype="float32")
 
@@ -668,7 +697,8 @@ class RemoteEmbedder:
 def _probe_embed(url: str, timeout: float = 3.0) -> dict | None:
     """GET /health общего сервиса. None, если недоступен."""
     import json as _json
-    from . import offline
+    from . import deadline, offline
+    timeout = min(timeout, deadline.remaining() or timeout)
     try:
         with offline.open_http(url.rstrip("/") + "/health", timeout=timeout) as r:
             return _json.loads(r.read())
@@ -698,6 +728,10 @@ def make_embedder(model_name: str, threads: int = 4):
         cfg = load_config() or {}
         want_fe = cfg.get("fastembed")
         if health is None:
+            from . import deadline, telemetry
+            telemetry.degrade("unavailable")
+            if deadline.remaining() is not None:
+                raise ConnectionError("grafit-embed недоступен, локальная загрузка вне бюджета")
             log(f"⚠ grafit-embed {url} недоступен — гружу модель локально "
                   f"(подними сервис: `grafit up`)")
         elif health.get("model") != model_name:
@@ -707,7 +741,7 @@ def make_embedder(model_name: str, threads: int = 4):
             log(f"⚠ grafit-embed на fastembed {health['fastembed']}, индекс собран на "
                   f"{want_fe} — вектора не сойдутся; гружу локально (или перезалей `--no-cache`)")
         else:
-            return RemoteEmbedder(url, model_name)
+            return RemoteEmbedder(url, model_name, version=health.get("fastembed") or want_fe)
     from fastembed import TextEmbedding
     from . import offline
     return TextEmbedding(model_name=model_name, threads=threads, **offline.model_kwargs())
@@ -732,7 +766,40 @@ def connect(host: str, port: int):
     from . import offline
     offline.require_local(host)
     from falkordb import FalkorDB
+    from . import deadline
+    timeout = deadline.remaining()
+    if timeout is not None:
+        return FalkorDB(host=host, port=port, socket_timeout=timeout, socket_connect_timeout=timeout)
     return FalkorDB(host=host, port=port)
+
+
+def vector_rows(graph, query: str, params: dict) -> list:
+    """ANN может потерять привязку атрибута после смены схемы. Не меняем индекс
+    из читающего запроса: считаем те же расстояния по существующим векторам."""
+    from redis import ResponseError
+    from . import deadline, telemetry
+    with telemetry.phase("db"):
+        try:
+            left = deadline.remaining()
+            if left is not None and hasattr(graph, "ro_query"):
+                return graph.ro_query(query, params=params, timeout=max(1, int(left * 1000))).result_set
+            return graph.query(query, params=params).result_set
+        except ResponseError as exc:
+            if "timed out" in str(exc).lower():
+                raise TimeoutError("Таймаут поиска в графе") from exc
+            if "undefined attribute" not in str(exc).lower():
+                raise
+        telemetry.degrade("fallback")
+        columns = query.partition(" RETURN ")[2]
+        count = params["cand"] if "cand" in params else params["k"]
+        exact = ("MATCH (node:Entity) WHERE node.embedding IS NOT NULL "
+                 "WITH node, vec.cosineDistance(node.embedding, vecf32($q)) AS score "
+                 f"ORDER BY score, node.id LIMIT {int(count)} RETURN {columns}")
+        timeout = max(1, int(min(5, deadline.remaining() or 5) * 1000))
+        rows = graph.ro_query(exact, params={"q": params["q"]}, timeout=timeout).result_set
+        if not rows:
+            raise RuntimeError("Нет векторов в графе. Проверь grafit doctor и перезагрузи граф.")
+        return rows
 
 
 # FalkorDB обрезает ответ до RESULTSET_SIZE строк (по умолчанию 10000) молча: запрос «все
@@ -936,7 +1003,7 @@ def emb_cache_put(conn, model: str, mapping: dict) -> None:
     if conn is None or not mapping:
         return
     import numpy as np
-    payload = {h: np.asarray(list(v), dtype="float32").tobytes() for h, v in mapping.items()}
+    payload = {h: np.asarray(v, dtype="float32").tobytes() for h, v in mapping.items()}
     try:
         conn.hset(_emb_key(model), mapping=payload)
     except Exception:
@@ -1084,9 +1151,15 @@ def layer_of(sf: str | None) -> str | None:
 
 
 def kind_matches(sf: str | None, ft: str | None, kind: str) -> bool:
-    """Подходит ли узел под режим фильтра: all|code|tests|docs|prod|frontend|backend."""
+    """Подходит ли узел под режим фильтра: all|code|tests|docs|prod|frontend|backend|automation."""
     if kind == "all":
         return True
+    if kind in ("automation", "prod"):
+        from .extractors import automation
+        if automation(sf or ""):
+            return kind == "automation"
+        if kind == "automation":
+            return False
     is_test = is_test_path(sf)
     if kind == "tests":
         return is_test
@@ -1214,6 +1287,8 @@ def node_texts(n: dict, comm_labels: dict, root=None, cache=None, snippets=True)
     кластеризация) — в ключе кэша эмбеддингов она инвалидировала бы его целиком.
     Сниппет/доки/UI-текст читаются ОДИН раз на узел."""
     parts = [n.get("label", "")]
+    if snippets and n.get("summary"):
+        parts.append(n["summary"])
     if snippets and not n.get("no_snippet"):
         sf, loc = n.get("source_file"), n.get("source_location")
         parts.append(read_snippet(root, sf, loc, cache=cache))
@@ -1231,7 +1306,7 @@ def node_texts(n: dict, comm_labels: dict, root=None, cache=None, snippets=True)
 
 
 def synthetic_node(nid: str) -> bool:
-    return nid.startswith(("sql:", "frontend:")) or (nid.startswith("embedded:") and ":sql:" in nid.lower())
+    return nid.startswith(("sql:", "frontend:", "safe:")) or (nid.startswith("embedded:") and ":sql:" in nid.lower())
 
 
 def node_text(n: dict, comm_labels: dict, root=None, cache=None, snippets=True,

@@ -11,7 +11,7 @@ from importlib import metadata
 from pathlib import Path
 from uuid import uuid4
 
-from . import _archives, _clients, common, sources
+from . import _archives, _clients, _upgrade, common, sources
 
 _PACKAGE = 'grafit-mcp'
 _VOLUMES = {'grafit-falkordb': ('grafit-falkordb', '/data'),
@@ -148,6 +148,8 @@ def _update_containers(args, cfg):
         settings['model'] = model
     if not args.apply:
         return
+    if stack and getattr(args, 'containers_only', False):
+        _upgrade.gate(Path(sys.executable), Path.cwd())
     db = stack.get(cli.CONTAINER)
     if db:
         _docker('pull', cli.IMAGE, timeout=1800)
@@ -186,19 +188,22 @@ def _update_containers(args, cfg):
         _replace(cli.EMBED_CONTAINER, embed, rebuild, healthy, 300)
 
 
-def _instructions(apply):
+def _instructions(apply, *, auto_apply=False, include=None):
     from . import installer
     for root in roots(common.load_registry()):
-        result = installer.update_instructions(root, apply=False)
+        result = installer.update_instructions(root, include=include)
         if result['preview']:
             print(root, result['preview'], sep='\n', flush=True)
-        for conflict in result['conflicts']:
-            print(f'{root}: оставлено без изменения: {conflict}')
         if apply and result['changed']:
-            installer.update_instructions(root, apply=True)
+            applied = installer.update_instructions(root, apply=True, auto_apply=auto_apply, include=include)
+            if applied['blocked']:
+                print(root, applied['preview'].splitlines()[-1], flush=True)
 
 
 def after_update(args):
+    from . import __version__
+    if getattr(args, 'candidate', __version__) != __version__:
+        raise ValueError('Установлена не проверенная версия Grafit; службы и инструкции не изменены')
     cfg, meta = common.load_config() or {}, common.load_meta()
     _compatible(cfg, meta)
     if not args.package_only:
@@ -208,7 +213,7 @@ def after_update(args):
         else:
             _update_containers(args, cfg)
     if not args.skip_instructions:
-        _instructions(args.apply)
+        _instructions(args.apply, auto_apply=getattr(args, 'auto_apply', False), include=getattr(args, 'include', None))
 
 
 def update(args):
@@ -220,13 +225,17 @@ def update(args):
         return
     command = _package_command()
     print('Пакет:', ' '.join(command), flush=True)
+    print('До установки: временная среда, readiness --smoke и регрессия при заданном '
+          'GRAFIT_REGRESSION_CORPUS или GRAFIT_REGRESSION_PROJECT.')
     if not args.apply:
         after_update(args)
         return
     _compatible(common.load_config() or {}, common.load_meta())
-    subprocess.run(command, check=True)
+    candidate = _upgrade.install(command, _PACKAGE)
     # Import the newly installed version, including its templates and compatibility pins.
     payload = {k: getattr(args, k) for k in ('host', 'port', 'package_only', 'skip_instructions', 'apply')}
+    payload.update(candidate=candidate, auto_apply=getattr(args, 'auto_apply', False),
+                   include=getattr(args, 'include', None))
     subprocess.run([sys.executable, '-c',
                     'import json,sys,types; from grafit._lifecycle import after_update; '
                     'after_update(types.SimpleNamespace(**json.loads(sys.argv[1])))', json.dumps(payload)],
@@ -252,7 +261,7 @@ def _unhook(root, apply):
 
 
 def uninstall(args):
-    from . import installer, native
+    from . import _instruction_guard, installer, native
     command = _package_command(remove=True)
     registry = common.load_registry()
     stack = containers()
@@ -272,11 +281,19 @@ def uninstall(args):
         print(f'Удалить настройки, реестр, манифесты, native в {home} и тома Grafit')
     else:
         print('Данные, настройки и тома останутся на диске')
-    for root in roots(registry):
+    projects = roots(registry)
+    if args.apply:
+        for root in projects:
+            active = _instruction_guard.active_tasks(root)
+            if active:
+                raise ValueError(f'{root}: проект занят; удаление отменено: ' + ', '.join(active))
+    for root in projects:
         for client in _clients.FILES:
             change = installer.unconfigure(root, client, apply=args.apply)
             if change['preview']:
                 print(root, change['preview'], sep='\n')
+            if change['deferred']:
+                raise ValueError(f'{root}: проект занят; удаление остановлено')
             for conflict in change['conflicts']:
                 print(f'{root}: оставлено без изменения: {conflict}')
         _unhook(root, args.apply)

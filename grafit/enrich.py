@@ -204,9 +204,113 @@ def augment(root: Path, nodes: list, links: list, *, files=None) -> None:
     """Дополнить узлы и рёбра на месте. Не изменяет graph.json и исходники."""
     from . import frontend_sql, roslyn
     root = root.resolve()
+    _augment_declarations(root, nodes, links, files)
     _augment_sources(root, nodes, links)
     roslyn.augment(root, nodes, links)
     frontend_sql.augment(root, nodes, links, files=files)
+
+
+def _augment_declarations(root, nodes, links, files):
+    """Дополняем, а не дублируем объявления, уже известные graphify."""
+    from collections import defaultdict
+    from urllib.parse import unquote
+    import posixpath
+    from . import decls, extractors, frontend_sql, sources
+
+    patterns = common.load_ignore_patterns(root)
+    grouped = defaultdict(list)
+    for node in nodes:
+        sf = node.get('source_file')
+        if sf and (extractors.language(sf) or extractors.automation(sf)):
+            grouped[sf].append(node)
+    if files is None and not nodes:
+        files = sources._paths(root, (root / '.git').exists())
+    if files is not None:
+        for sf in files:
+            if extractors.language(sf) or extractors.automation(sf):
+                grouped.setdefault(sf, [])
+    if not grouped:
+        return
+    graph = frontend_sql._Graph(nodes, links)
+    sections, references = {}, []
+    for node in nodes:
+        sf = node.get('source_file')
+        if sf and node.get('label') in (sf, sf.rsplit('/', 1)[-1]):
+            sections[sf, ''] = node['id']
+    remaining = _MAX_PROGRAM
+    for sf in sorted(grouped):
+        if remaining <= 0 or len(nodes) >= graph.stop[0]:
+            common.log('Лимит скриптов и документов: показаны не все объявления.')
+            break
+        if not sources.indexed(sf, patterns) or not decls.supported(sf):
+            continue
+        path = common.source_path(root, sf)
+        text = _read(path, min(remaining, _MAX_FILE)) if path else None
+        if not text or '\0' in text:
+            continue
+        remaining -= len(text)
+        lang = extractors.language(sf)
+        items = extractors.symbols(sf, text)
+        if not lang:  # Скрытые каталоги автоматизации graphify часто не обходит.
+            items = [extractors.Symbol(name, a, 'function', b) for name, a, b in
+                     decls.spans(decls.declarations(sf, text), text.splitlines())]
+        if not items:
+            continue
+        owner, known = None, {}
+        suppress = all(item.no_snippet for item in items)
+        for n in grouped[sf]:
+            if suppress:
+                n['no_snippet'] = True
+            label = n.get('label') or ''
+            if label in (path.name, sf):
+                owner = n['id']
+            elif m := re.search(r'\d{1,9}', str(n.get('source_location') or '')):
+                known[int(m[0]), label.removesuffix('()')] = n
+        if not owner:
+            owner = graph.node(f'safe:file:{sf}', path.name, sf, 1)
+            if lang == 'Markdown' and owner:
+                nodes[-1]['file_type'] = 'document'
+        sections[sf, ''] = owner
+        functions, calls = {}, []
+        for item in items:
+            if len(nodes) >= graph.stop[0]:
+                break
+            existing = known.get((item.line, item.name))
+            if existing:
+                ident = existing['id']
+                if lang:
+                    existing.update(item.node(sf), label=existing['label'])
+            else:
+                prefix = 'safe' if item.no_snippet else 'decl'
+                # DML: тот же узел, к которому frontend_sql добавляет reads_table/writes_table.
+                ident = (f'sql:query:{sf}:{item.line}:{item.name}' if item.kind == 'query'
+                         else f'{prefix}:{sf}:{item.line}:{item.kind}:{item.name}')
+                if ident not in graph.ids:
+                    graph.ids.add(ident)
+                    nodes.append({'id': ident, **item.node(sf)})
+            graph.link(owner, ident, 'contains')
+            if item.kind == 'section':
+                slug = re.sub(r'[^\w -]', '', item.name.lower()).replace(' ', '-')
+                sections.setdefault((sf, slug), ident)
+                references.extend((ident, sf, link) for link in item.links)
+            if item.kind == 'function':
+                functions[item.name.lower() if lang == 'PowerShell' else item.name] = ident
+            for param in item.parameters:
+                arg = graph.node(f'safe:param:{ident}:{param}', f'{item.name}.{param}', sf, item.line)
+                graph.link(ident, arg, 'parameter')
+            if item.calls:
+                calls.append((ident, item.calls))
+            if item.file_calls:
+                calls.append((owner, item.file_calls))
+        for caller, names in calls:
+            for name in names:
+                target = functions.get(name.lower() if lang == 'PowerShell' else name)
+                graph.link(caller, target, 'calls_inferred')
+    for ident, sf, href in references:
+        path, _, fragment = unquote(href).partition('#')
+        path = path.split('?', 1)[0]
+        target = posixpath.normpath(posixpath.join(posixpath.dirname(sf), path)) if path else sf
+        graph.link(ident, sections.get((target, fragment.lower())), 'references')
 
 
 def _augment_sources(root, nodes, links):

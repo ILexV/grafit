@@ -121,8 +121,6 @@ def _index(root, name, host, port, model, no_snippets, no_cache, threads, batch,
     if dropped:
         common.log(f"пропущено узлов из игнорируемых файлов (.graphifyignore + умолчания "
                    f"{', '.join(common.default_ignore()) or '—'}): {dropped}")
-    if not nodes:
-        sys.exit(f"граф '{name}' пуст после фильтрации, предыдущий граф оставлен без изменений")
     del g
     for node in nodes:
         sf = node.get("source_file")
@@ -130,6 +128,8 @@ def _index(root, name, host, port, model, no_snippets, no_cache, threads, batch,
             node["source_file"] = Path(sf).relative_to(root).as_posix()
     from . import enrich
     enrich.augment(root, nodes, links, files=snapshot.files)
+    if not nodes:
+        sys.exit(f"граф '{name}' пуст после фильтрации, предыдущий граф оставлен без изменений")
     layers = common.configure_layers(root, nodes)
     comm_labels = json.loads(labels_p.read_text(encoding="utf-8")) if labels_sha else {}
     common.log(f"проект: {root}\nграф FalkorDB: '{name}'  ({len(nodes)} узлов, {len(links)} рёбер)")
@@ -142,11 +142,12 @@ def _index(root, name, host, port, model, no_snippets, no_cache, threads, batch,
     if switching:
         common.log(f"смена модели (было {cfg['model']}) — ОСТАЛЬНЫЕ проекты надо перезалить!")
 
-    # У старых установок ключи Redis не включали версию fastembed. Не читаем их
-    # после первого версионированного прохода и при явном --no-cache.
+    # В 0.2 разделитель — два символа «\» и «0». Не менять: это уже ключи Redis.
     version = (None if no_cache else cfg.get("fastembed")) or _installed_version()
-    legacy = not cfg.get("fastembed") and cfg.get("model") == model_name and not no_cache
-    namespace = model_name if legacy or not version else f"{model_name}\\0{version}"
+    if not version:
+        raise RuntimeError("не удалось определить версию fastembed для кэша эмбеддингов")
+    namespace = f"{model_name}\\0{version}"
+    migrate = not no_cache and _index_cache.legacy_compatible(cfg, prev, model_name, host, port)
     # Метка сообщества входит в full-text, но не в эмбеддинг: при повторной
     # кластеризации graphify меняет её даже у неизменившихся символов.
     sc = common.strip_control
@@ -195,9 +196,9 @@ def _index(root, name, host, port, model, no_snippets, no_cache, threads, batch,
         # Для изменения одних связей не нужен даже Redis-кэш векторов.
         if not batch_rows:
             return {}, cfg["dim"], None
-        return _embeddings(batch_rows, passages, host, port, model_name, switching or no_cache,
+        return _embeddings(batch_rows, passages, host, port, model_name, no_cache,
                            min(threads, job.cpu) if job.cpu else threads, batch, cache, job, version,
-                           cfg.get("dim") if not switching else None)
+                           cfg.get("dim") if not switching else None, switching=switching, migrate=migrate)
 
     @contextmanager
     def publish():
@@ -267,15 +268,16 @@ def _index(root, name, host, port, model, no_snippets, no_cache, threads, batch,
 
 
 def _embeddings(rows, passages, host, port, model_name, no_cache, threads, batch,
-                cache, job, version, dim):
+                cache, job, version, dim, *, switching, migrate):
     """Записываем только полностью полученные пакеты, до перехода к следующему."""
     hashes = dict.fromkeys(r["key"] for r in rows)
     vectors = {}
-    cache.restore(hashes, vectors)
+    if not no_cache:
+        cache.restore(hashes, vectors)
     restored = len(vectors)
     job.resumed = restored
     conn = common.emb_redis(host, port)
-    if not no_cache and restored < len(hashes):
+    if not (no_cache or switching) and restored < len(hashes):
         vectors.update(common.emb_cache_get(conn, model_name, [k for k in hashes if k not in vectors]))
     if vectors:
         dim = dim or len(next(iter(vectors.values())))
@@ -283,9 +285,9 @@ def _embeddings(rows, passages, host, port, model_name, no_cache, threads, batch
             raise RuntimeError("неверная размерность кэшированных векторов; повтори с --no-cache")
     job.begin("embedding", len(hashes), len(vectors))
     common.log(f"эмбеддинги: восстановлено {restored}, из Redis {len(vectors) - restored}, "
-               f"считаю {len(hashes) - len(vectors)} из {len(hashes)} уникальных")
+               f"осталось {len(hashes) - len(vectors)} из {len(hashes)} уникальных")
     if len(vectors) == len(hashes):
-        return vectors, dim, version if restored else None
+        return vectors, dim, version
     try:
         emb = common.make_embedder(model_name, threads=threads)
     except Exception as ex:
@@ -295,12 +297,22 @@ def _embeddings(rows, passages, host, port, model_name, no_cache, threads, batch
         if health.get("model") != model_name:
             raise RuntimeError("модель сервиса изменилась или сервис недоступен")
         actual = health.get("fastembed")
-        batch = batch or 128
+        batch = min(batch or 128, 1024)
+        if health.get("dim") is not None and dim and health["dim"] != dim:
+            raise RuntimeError("несовместимая размерность модели сервиса")
+        migrate = migrate and health.get("status") == "ok" and health.get("dim") == dim
     else:
         actual = common.fastembed_version()
         batch = batch or 16
-    if version and actual and actual != version:
+        # Если настроенный сервис недоступен или несовместим, локальный fallback
+        # не является подтверждением его прежнего пространства векторов.
+        migrate = migrate and not common.embed_url()
+    if actual != version:
         raise RuntimeError(f"несовместимая версия fastembed: {actual} вместо {version}; повтори с --no-cache")
+    if migrate and conn is not None:
+        missing = (k for k in hashes if k not in vectors)
+        vectors.update(_index_cache.migrate_vectors(conn, model_name, dim, missing, passages, emb, batch, job))
+        job.advance(len(vectors))
     missing = (k for k in hashes if k not in vectors)
     while keys := list(islice(missing, batch)):
         job.advance(len(vectors))

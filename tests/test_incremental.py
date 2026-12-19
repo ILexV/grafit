@@ -68,7 +68,7 @@ def project(isolated_db, tmp_path, monkeypatch):
         monkeypatch.setattr(common, attr, home / filename)
     monkeypatch.setattr(common, "_LAYERS", ContextVar("layers", default={}))
     monkeypatch.setattr(common, "make_embedder", lambda *a, **kw: pytest.fail("нет вектора в тестовом кэше"))
-    common.save_config({"model": "local", "dim": 4})
+    common.save_config({"model": "local", "dim": 4, "fastembed": "1.0"})
     root = tmp_path / "project"
     out = root / "graphify-out"
     out.mkdir(parents=True)
@@ -77,7 +77,7 @@ def project(isolated_db, tmp_path, monkeypatch):
 
     def load(nodes, edges, **options):
         (out / "graph.json").write_text(json.dumps({"nodes": nodes, "links": edges}))
-        vectors = {common.text_hash("local", common.node_texts(n, {}, root=root)[1]):
+        vectors = {common.text_hash("local\\01.0", common.node_texts(n, {}, root=root)[1]):
                    ([0., 1., 0., 0.] if n["label"] == "newlabel" else [1., 0., 0., 0.]) for n in nodes}
         common.emb_cache_put(connection, "local", vectors)
         try:

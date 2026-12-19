@@ -1,6 +1,7 @@
 """Read-only diagnostics and explicit, preview-first maintenance commands."""
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import shutil
@@ -216,6 +217,14 @@ def doctor(args):
             except _errors():
                 report(f'mcp:{root.name}:{client}', 'error', 'повреждена конфигурация клиента')
         report('mcp:' + root.name, 'ok' if active else 'warning', ', '.join(active) or 'не настроен')
+        try:
+            rules = installer.instruction_status(root)
+            status = rules['status']
+            level = 'ok' if status == 'current' else 'error' if status == 'incompatible' else 'warning'
+            report('instructions:' + root.name, level, '; '.join(rules['problems']) or
+                   f"{status} · MCP {rules['mcp_version']}")
+        except _errors():
+            report('instructions:' + root.name, 'error', 'не удалось проверить инструкции')
     try:
         db = common.connect(args.host, args.port)
         live = _archives.live_graphs(db)
@@ -247,7 +256,7 @@ def doctor(args):
         raise SystemExit(1)
 
 
-def _rebuild(name, root, entry, args):
+def _rebuild(name, root, entry, args, *, no_cache):
     from . import refresh
     if not root.is_dir() or common.project_root(root) != root:
         raise ValueError(f'{name}: нужен зарегистрированный локальный корень проекта')
@@ -263,7 +272,7 @@ def _rebuild(name, root, entry, args):
         return snapshot
 
     if not refresh.load_coalesced(name, prepare=prepare, project=str(root), host=args.host, port=args.port,
-                                  force=True, no_cache=True, no_snippets=bool(entry.get('no_snippets'))):
+                                  force=True, no_cache=no_cache, no_snippets=bool(entry.get('no_snippets'))):
         raise RuntimeError(f'{name}: идёт загрузка, повторите позже')
 
 
@@ -318,8 +327,14 @@ def _maintain(args):
                 # The remote embedder must not silently rebuild using the old implementation.
                 _archives.publish({common.META_PATH: updated,
                                    common.CONFIG_PATH: {**cfg, 'fastembed': cli.PINNED_FASTEMBED}})
+        # Решение по исходному cfg, до смены глобальной версии. Смена только
+        # схемы графа допускает проверенный перенос векторов прежней версии Grafit.
+        from . import _index_cache
         for name in plan:
-            _rebuild(name, Path(reg[name]), meta.get(name, {}), args)
+            entry = meta.get(name, {})
+            reuse = (not repair and cfg.get('fastembed') == cli.PINNED_FASTEMBED
+                     and _index_cache.legacy_compatible(cfg, entry, cfg['model'], args.host, args.port))
+            _rebuild(name, Path(reg[name]), entry, args, no_cache=not reuse)
 
 
 def _run(args):
@@ -365,5 +380,9 @@ def register(sub):
             group.add_argument('--package-only', action='store_true', help='без Docker')
             group.add_argument('--containers-only', action='store_true', help='не менять пакет')
             p.add_argument('--skip-instructions', action='store_true', help='не изменять управляемые инструкции')
+            p.add_argument('--auto-apply', action='store_true',
+                           help='разрешить instructions --watch применять отложенные обновления')
+            p.add_argument('--include', action=argparse.BooleanOptionalAction, default=None,
+                           help='вынести инструкции в подключаемые файлы .grafit/')
         if cmd == 'uninstall':
             p.add_argument('--purge', action='store_true', help='также удалить настройки и данные Grafit')

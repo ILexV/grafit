@@ -12,7 +12,7 @@ from itertools import combinations
 from pathlib import Path, PurePosixPath
 import re
 
-from . import common, compatibility, contracts, dupes, insights, nav
+from . import common, compatibility, contracts, dupes, insights, nav, review_scope, workspace
 from ._task_copies import copies
 
 
@@ -60,6 +60,14 @@ class _Task:
     unresolved: list = field(default_factory=list)
     risks: list = field(default_factory=list)
     partial: bool = False
+    masks: list[str] = field(default_factory=list)
+    exclude: list[str] = field(default_factory=list)
+
+    def denied(self, sf):
+        return any(review_scope._matches(sf, mask) for mask in self.exclude)
+
+    def matches(self, sf):
+        return any(review_scope._matches(sf, mask) for mask in self.masks) and not self.denied(sf)
 
 
 def _parse(roots, tasks, architecture, limit, *, registration=False):
@@ -94,41 +102,61 @@ def _parse(roots, tasks, architecture, limit, *, registration=False):
         change = row.get('change', 'edit')
         if not isinstance(change, str) or change not in _CHANGES:
             raise ValueError('change: add, edit, read, rename, signature или delete')
-        files = _list(row, 'files', 128)
+        files = _list(row, 'files', 256)
         symbols = _list(row, 'symbols', 128)
         claims = _list(row, 'contracts', 128)
         if any(not re.fullmatch(r'[\w .:/{}@*+#-]{1,256}', c) or not c.strip()
                or common.is_sensitive(c) or '://' in c for c in claims):
             raise ValueError('Нужны имена контрактов без URL и параметров запроса')
-        count += len(files) + len(symbols) + len(claims)
+        count += len(symbols) + len(claims)
         if count > 128 or not (files or symbols or claims or registration):
-            raise ValueError('Укажи files, symbols или contracts для каждой задачи, суммарно до 128 целей')
+            raise ValueError('Укажи files, symbols или contracts для каждой задачи, до 128 символов и контрактов')
         for s in symbols:
             if not s.strip() or len(s) > 512 or not s.isprintable() or common.is_sensitive(s):
                 raise ValueError('Недопустимый селектор символа')
             if not s.startswith('@id:') and (m := nav._FILE_SELECTOR.fullmatch(s)):
                 _path(m[1])
-        plans[name] = _Task(name, agent, project, change, {_path(f) for f in files},
-                            list(dict.fromkeys(symbols)), list(dict.fromkeys(_list(row, 'depends_on', 32))),
-                            list(dict.fromkeys(' '.join(c.split()) for c in claims)))
+        plan = plans[name] = _Task(name, agent, project, change, set(),
+                                   list(dict.fromkeys(symbols)), list(dict.fromkeys(_list(row, 'depends_on', 32))),
+                                   list(dict.fromkeys(' '.join(c.split()) for c in claims)))
+        if files:
+            allow, deny = review_scope._rules(files)
+            # Маски запрета (включая !.env*) никогда не являются целью чтения.
+            plan.exclude = list(dict.fromkeys(deny))
+            for sf in dict.fromkeys(_path(f) for f in allow):
+                if any(c in sf for c in '*?['):
+                    plan.masks.append(sf)
+                elif not plan.denied(sf):
+                    plan.files.add(sf)
     if any(not _NAME.fullmatch(dep) or (not registration and dep not in plans) or dep == t.name
            for t in plans.values() for dep in t.depends):
         raise ValueError('depends_on: укажи другую задачу из этого запроса')
+    from ._task_scope import expand
+    for project, root in roots.items():
+        wildcard = [t for t in plans.values() if t.project == project and t.masks]
+        if wildcard:
+            expand(root, wildcard)
     return plans, modules
 
 
-def _indexes(roots, graphs):
+def _indexes(roots, graphs, names):
     out = {}
     for project, root in roots.items():
         # Не привязываем к дереву без графа метаданные одноимённого проекта реестра.
         if graphs.get(project) is None:
-            out[project] = {'available': False, 'state': 'unknown', 'stale': None, 'reason': 'no_graph'}
+            out[project] = {'graph': names.get(project), 'available': False, 'state': 'unknown',
+                            'stale': None, 'reason': 'no_graph'}
             continue
-        f = common.graph_freshness(common.graph_name(project), root)
+        from . import inventory
+        f = common.graph_freshness(names[project], root)
         meta = f['graph']
         known = f['state'] != 'unknown' or f.get('reason') == 'missing_manifest'
-        out[project] = {'available': True, 'state': f['state'],
-                        'stale': common.is_stale(f) if known else None,
+        drift = inventory.drift(f, root)
+        stale = common.is_stale(f) if known else None
+        if known and drift['code_files'] == 0 and drift['docs_files']:
+            stale = False
+        out[project] = {'graph': names[project], 'available': True, 'state': f['state'],
+                        'stale': stale, **drift,
                         'behind': f.get('behind'), 'reason': f.get('reason'),
                         'changed_files': len(f['code_changed']) if f.get('code_changed') is not None else None,
                         **{k: meta.get(k) for k in ('built_at', 'short', 'nodes', 'edges')}}
@@ -142,19 +170,20 @@ def _location(project, node):
             'label': label if _LABEL.fullmatch(label) else None}
 
 
-def _resolve(plans, graphs, *, registration=False):
+def _resolve(plans, graphs, *, registration=False, names=None):
     # Кэш в пределах запроса: повторный селектор не требует нового обхода.
     cache = {}
     extra = 32
+    file_budget = 128
     active = None
     for t in plans.values():
         graph = graphs.get(t.project)
         if graph is not None and not registration and active != t.project:
-            common.use_layers(common.graph_name(t.project))
+            common.use_layers(names[t.project])
             active = t.project
         # Один явный файл ограничивает поиск одноимённых символов. Не сужаем
         # остальные селекторы по файлам, найденным уже в процессе обхода.
-        scope = next(iter(t.files)) if len(t.files) == 1 else None
+        scope = next(iter(t.files)) if len(t.files) == 1 and not t.masks else None
         for raw in t.selectors:
             selector = f'{scope}:{raw}' if scope and ':' not in raw else raw
             key = t.project, selector
@@ -169,6 +198,9 @@ def _resolve(plans, graphs, *, registration=False):
             risk = cache[key]
             node = risk.get('symbol')
             if node and 'alternatives' not in risk and _valid_file(node['sf']):
+                if t.denied(node['sf']):
+                    t.unresolved.append({'selector': selector, 'reason': 'excluded'})
+                    continue
                 t.files.add(node['sf'])
                 t.scoped.add(node['sf'])
                 if node['id'] not in t.nodes:
@@ -180,6 +212,9 @@ def _resolve(plans, graphs, *, registration=False):
             t.unresolved.append({'selector': selector, 'reason': reason})
             if not selector.startswith('@id:') and (m := nav._FILE_SELECTOR.fullmatch(selector)):
                 sf = _path(m[1])
+                if t.denied(sf):
+                    t.unresolved[-1]['reason'] = 'excluded'
+                    continue
                 t.files.add(sf)
                 t.scoped.add(sf)
                 if reason != 'ambiguous' and _LABEL.fullmatch(m[3]):
@@ -189,9 +224,10 @@ def _resolve(plans, graphs, *, registration=False):
         # Для файлов без явных символов ищем потребителей файла и определений,
         # не приписывая агенту работу над каждой найденной функцией.
         for sf in sorted(t.files - t.scoped):
-            if not extra:
+            if not extra or not file_budget:
                 t.partial = True
                 break
+            file_budget -= 1
             rows = graph.query("MATCH (n:Entity) WHERE n.source_file = $sf AND n.file_type = 'code' "
                                "RETURN n.id, n.label, n.file_type, n.source_file, n.source_location "
                                "ORDER BY n.id LIMIT 17", params={'sf': sf}).result_set
@@ -278,6 +314,8 @@ def _overlaps(plans, by_file):
         for contract in t.contracts:
             claims[t.project, 'contract', contract].append(t.name)
         for item in t.unresolved:
+            if item['reason'] == 'excluded':
+                continue
             selector = item['selector']
             if selector.startswith('@id:') or not nav._FILE_SELECTOR.fullmatch(selector):
                 claims[t.project, 'symbol', selector].append(t.name)
@@ -300,6 +338,8 @@ def _overlaps(plans, by_file):
         for a, b in combinations((n for n in names if plans[n].change != 'read'), 2):
             if (a, b, sf) not in exact:
                 conflicts.append({'kind': 'file', 'tasks': [a, b], 'project': project, 'file': sf})
+    from ._task_scope import mask_conflicts
+    mask_conflicts(plans, conflicts)
     return shared, conflicts
 
 
@@ -473,22 +513,31 @@ def _advice(plans, dependencies, conflicts):
     return _schedule(plans, dependencies, conflicts)
 
 
-def analyze(roots: dict[str, Path], graphs: dict, tasks: list[dict], *,
-            architecture: dict[str, dict[str, str]] | None = None, limit: int = 30) -> dict:
+def analyze(roots: dict[str, Path], graphs: dict, tasks: list[dict] | None = None, *,
+            architecture: dict[str, dict[str, str]] | None = None, limit: int = 30,
+            active: bool = False) -> dict:
     """Снимок совместной работы. task, agent, project обязательны; files, symbols и contracts
     задают область. change: edit (по умолчанию), add, delete, rename, signature или read.
     depends_on — ID задач запроса. architecture: проект → префикс пути → ID модуля.
     limit ограничивает каждую выдачу находок, но не перечень задач, агентов и индексов.
     """
+    if tasks is None or active:
+        if not 1 <= len(roots) <= 8 or tasks is not None and not isinstance(tasks, list):
+            raise ValueError('Нужно 1–8 проектов, tasks — список задач')
+        tasks = [*workspace.active_tasks(roots), *(tasks or ())]
     plans, modules = _parse(roots, tasks, {} if architecture is None else architecture, limit)
+    names = workspace.graph_names(roots)
     # Псевдонимы workspace могут схлопнуться в одно имя БД (app-ui и app_ui).
     # Не использовать чужие символы, слои и метаданные даже при совпадении имени.
     if graphs:
         meta = common.load_meta()
+        for p in roots:
+            if graphs.get(p) is not None and p not in names:
+                names[p] = getattr(roots, 'preferred', {}).get(p) or common.graph_name(p)
         graphs = {p: graphs[p] for p, root in roots.items() if graphs.get(p) is not None
-                  and (not (stored := meta.get(common.graph_name(p), {}).get('root'))
+                  and (not (stored := meta.get(names[p], {}).get('root'))
                        or Path(stored).resolve() == root.resolve())}
-    copy_context().run(_resolve, plans, graphs)
+    copy_context().run(_resolve, plans, graphs, names=names)
     overlay = _Overlay(modules, limit)
     by_file = defaultdict(list)
     agents = defaultdict(list)
@@ -500,7 +549,7 @@ def analyze(roots: dict[str, Path], graphs: dict, tasks: list[dict], *,
             overlay.mark(t.project, sf, t.name, 'touched')
         rows.append({'task': t.name, 'agent': t.agent, 'project': t.project, 'change': t.change,
                      'files': sorted(t.files), 'symbols': list(t.nodes.values()), 'contracts': t.contracts,
-                     'unresolved': t.unresolved})
+                     'masks': t.masks, 'exclude': t.exclude, 'unresolved': t.unresolved})
     shared, conflicts = _overlaps(plans, by_file)
     impact, dependencies = _relations(plans, by_file, roots, overlay, limit)
     _shared_resources(plans, _resource_edges(plans, graphs), conflicts)
@@ -515,7 +564,7 @@ def analyze(roots: dict[str, Path], graphs: dict, tasks: list[dict], *,
               'symbols': len({(plans[n].project, i) for n in names for i in plans[n].nodes}),
               'conflicts': conflict_counts[agent]}
              for agent, names in agents.items()]
-    return {**advice, 'indexes': _indexes(roots, graphs), 'tasks': rows, 'agents': stats, 'impact': impact,
+    return {**advice, 'indexes': _indexes(roots, graphs, names), 'tasks': rows, 'agents': stats, 'impact': impact,
             'shared': shared[:limit], 'conflicts': conflicts[:limit], 'dependencies': dependencies[:limit],
             'duplicates': duplicates, 'overlay': overlay.result(),
             'truncated': partial or overlay.partial or any(i['truncated'] for i in impact.values())

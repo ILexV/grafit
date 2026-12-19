@@ -4,12 +4,13 @@ from __future__ import annotations
 import asyncio
 import os
 import time
-from collections import deque
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from typing import Literal
 
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException
 from starlette.requests import Request
 
 from .embed_runtime import BatchTuner, PROVIDERS, enforce_ram, load_model, tune_threads
@@ -44,20 +45,71 @@ def _load():
     return _model
 
 
+# Лимиты независимы: фоновая загрузка не может занять последний слот поиска.
+# Время очереди суммируется за все кванты, без работы самой модели.
+_CAPACITY = {"interactive": 96, "background": 32}
+_WAIT_MS = {"interactive": 2000, "background": 60000}
+_BURST = 8
+
+
 class EmbedRequest(BaseModel):
-    texts: list[str]
+    texts: list[str] = Field(max_length=1024)
     batch_size: int | None = Field(default=None, ge=0)
     priority: Literal["interactive", "background"] | None = None
+    timeout_ms: int | None = Field(default=None, gt=0, le=2_147_483_647)
 
 
-class _Pending:
-    def __init__(self, req, future):
+class _Pending(asyncio.Future):
+    def __init__(self, req, lane, queue):
+        super().__init__()
         self.req = req
-        self.future = future
+        self.lane = lane
+        self.queue = queue
+        self.queue_ms = 0.
+        self.expires = (self.get_loop().time() + req.timeout_ms / 1000
+                        if req.timeout_ms else float("inf"))
+        self.timer = None
+        self.solo = False
         self.vectors = [None] * len(req.texts)
         # Длины в символах — дешёвая оценка числа токенов без повторной токенизации.
         self.order = sorted(range(len(req.texts)), key=lambda i: len(req.texts[i]))
         self.pos = 0
+        self.add_done_callback(self._cleanup)
+        if req.texts:
+            self.enqueue()
+        else:
+            self.set_result([])
+
+    def _cleanup(self, _):
+        self.queue.pop(self, None)
+        if self.timer:
+            self.timer.cancel()
+
+    def _expire(self):
+        if not self.done():
+            self.set_exception(HTTPException(504, "Истекло время ожидания эмбеддингов"))
+
+    def enqueue(self):
+        if self.timer:
+            self.timer.cancel()
+        self.queued = self.get_loop().time()
+        self.deadline = min(self.expires, self.queued + (_WAIT_MS[self.lane] - self.queue_ms) / 1000)
+        self.timer = self.get_loop().call_at(self.deadline, self._expire)
+        self.queue[self] = None
+
+    def dispatch(self):
+        self.queue.pop(self)
+        self.timer.cancel()
+        now = self.get_loop().time()
+        self.queue_ms += (now - self.queued) * 1000
+        # Таймер может ещё ждать своего хода после занятого event loop.
+        if now >= self.deadline:
+            self._expire()
+        if self.done():
+            return False
+        if self.req.timeout_ms:
+            self.timer = self.get_loop().call_at(self.expires, self._expire)
+        return True
 
     def bucket(self):
         return max(1, len(self.req.texts[self.order[self.pos]])).bit_length()
@@ -74,22 +126,22 @@ class _BatchQueue:
     """Один запуск модели на несколько клиентов; после 8 поисков обслуживаем фон."""
 
     def __init__(self):
-        self.interactive = deque()
-        self.background = deque()
+        self.interactive = OrderedDict()
+        self.background = OrderedDict()
+        self.running = {"interactive": 0, "background": 0}
         self.worker = None
         self.tuner = BatchTuner(THREADS, False, BATCH_SIZE, RAM_MB, VRAM_MB)
 
     def submit(self, req):
-        if len(self.interactive) + len(self.background) >= 128:
-            from fastapi import HTTPException
-            raise HTTPException(503, "Очередь эмбеддингов заполнена")
-        future = asyncio.get_running_loop().create_future()
+        lane = req.priority or ("interactive" if len(req.texts) == 1 else "background")
+        queue = self.interactive if lane == "interactive" else self.background
         if not req.texts:
-            future.set_result([])
-            return future
-        urgent = req.priority == "interactive" or (not req.priority and len(req.texts) == 1)
-        queue = self.interactive if urgent else self.background
-        queue.append(_Pending(req, future))
+            return _Pending(req, lane, queue)
+        if len(queue) + self.running[lane] >= _CAPACITY[lane]:
+            raise HTTPException(503, "Очередь эмбеддингов заполнена", headers={"Retry-After": "1"})
+        if sum(map(len, req.texts)) > 1 << 20:
+            raise HTTPException(413, "Слишком большой пакет эмбеддингов")
+        future = _Pending(req, lane, queue)
         if self.worker is None or self.worker.done():
             self.worker = asyncio.create_task(self._drain())
         return future
@@ -99,56 +151,68 @@ class _BatchQueue:
         # Небольшое окно только при переходе от простоя, не перед каждой порцией.
         await asyncio.sleep(.002)
         while self.interactive or self.background:
-            urgent = self.interactive and (burst < 8 or not self.background)
+            urgent = bool(self.interactive) and (burst < _BURST or not self.background)
             queue = self.interactive if urgent else self.background
-            bucket = queue[0].bucket()
+            first = next(iter(queue))
+            bucket = first.bucket()
             limit = self.tuner.size(bucket)
-            if urgent and self.background:
-                limit = min(limit, 8 - burst)
+            if urgent:
+                limit = min(limit, _BURST - burst if self.background else _BURST)
             parts, count = [], 0
             while queue and count < limit:
-                job = queue[0]
-                if job.future.cancelled():
-                    queue.popleft()
-                    continue
+                job = next(iter(queue))
                 if job.bucket() != bucket or (job.req.batch_size and job.req.batch_size <= count):
                     break
+                if job.solo and parts:
+                    break
+                if not job.dispatch():
+                    continue
                 if job.req.batch_size:
                     limit = min(limit, job.req.batch_size)
                 indices = job.take(bucket, limit - count)
-                parts.append((queue.popleft(), indices))
+                parts.append((job, indices))
                 count += len(indices)
+                if job.solo:
+                    break
             if not parts:
                 continue
             burst = burst + count if urgent else 0
-            await self._run(queue, bucket, parts)
+            self.running[first.lane] = len(parts)
+            try:
+                await self._run(bucket, parts)
+            finally:
+                self.running[first.lane] = 0
 
-    async def _run(self, queue, bucket, parts):
+    async def _run(self, bucket, parts):
         texts = [job.req.texts[i] for job, indices in parts for i in indices]
         start = time.perf_counter()
         try:
             vectors = await asyncio.to_thread(_batch, texts)
         except Exception as error:
             if len(parts) == 1:
-                future = parts[0][0].future
-                if not future.cancelled():
-                    future.set_exception(error)
+                job = parts[0][0]
+                if not job.done():
+                    job.set_exception(error)
             else:
-                # Изолируем ошибку конкретного клиента, остальные не теряют результаты.
-                for part in parts:
-                    if not part[0].future.cancelled():
-                        await self._run(queue, bucket, [part])
+                # Повторяем раздельно, но через очередь: ошибка фона не блокирует поиск.
+                for job, indices in parts:
+                    if not job.done():
+                        job.pos -= len(indices)
+                        job.solo = True
+                        job.enqueue()
             return
         self.tuner.record(bucket, len(texts), time.perf_counter() - start)
         cursor = 0
         for job, indices in parts:
-            if not job.future.cancelled():
+            if job.get_loop().time() >= job.expires:
+                job._expire()
+            if not job.done():
                 for offset, index in enumerate(indices):
                     job.vectors[index] = vectors[cursor + offset]
                 if job.pos < len(job.order):
-                    queue.append(job)
+                    job.enqueue()
                 else:
-                    job.future.set_result(job.vectors)
+                    job.set_result(job.vectors)
             cursor += len(indices)
 
 
@@ -167,13 +231,19 @@ def health():
     return {"status": "ok" if _model is not None else "loading", "model": MODEL,
             "dim": _dim, "fastembed": fastembed.__version__, "provider": _provider,
             "threads": THREADS, "batch_size": _queue.tuner.initial,
-            "batch_by_length": _queue.tuner.sizes, "ram_mb": RAM_MB, "vram_mb": VRAM_MB}
+            "batch_by_length": _queue.tuner.sizes, "ram_mb": RAM_MB, "vram_mb": VRAM_MB,
+            "queue": {lane: {"waiting": len(getattr(_queue, lane)), "running": _queue.running[lane],
+                              "capacity": capacity, "max_wait_ms": _WAIT_MS[lane]}
+                      for lane, capacity in _CAPACITY.items()}}
 
 
 async def embed(req: EmbedRequest):
     # Префиксы e5 (query:/passage:) добавляет клиент.
-    vecs = await _queue.submit(req)
-    return {"model": MODEL, "dim": (len(vecs[0]) if vecs else _dim), "embeddings": vecs}
+    pending = _queue.submit(req)
+    vecs = await pending
+    import fastembed
+    return {"model": MODEL, "dim": (len(vecs[0]) if vecs else _dim), "embeddings": vecs,
+            "fastembed": fastembed.__version__, "queue_ms": round(pending.queue_ms, 3)}
 
 
 async def _http_embed(req: EmbedRequest, request: Request):

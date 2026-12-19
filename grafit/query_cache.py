@@ -76,37 +76,50 @@ def _write(path, cipher, digest, value):
 
 
 def cached(namespace, key, compute):
-    """Вернуть вектор или результат search_ex; сбой кэша не скрывает ошибку compute."""
-    if _READ is None or os.environ.get('GRAFIT_QUERY_CACHE') == '0':
-        return compute()
+    """Вернуть вектор или результат поиска; сбой кэша не скрывает ошибку compute."""
+    return cached_many(namespace, [key], lambda _: [compute()])[0]
+
+
+def cached_many(namespace, keys, compute):
+    """Одна пачка compute(индексы промахов), включая случай частичного попадания."""
     directory = common.HOME / 'query-cache'
-    try:
-        cipher = _cipher(directory)
-    except OSError:
-        cipher = None
+    cipher = None
+    if _READ is not None and os.environ.get('GRAFIT_QUERY_CACHE') != '0':
+        try:
+            cipher = _cipher(directory)
+        except OSError:
+            pass
     if cipher is None:
-        return compute()
-    raw = json.dumps((_VERSION, sources.INDEX_VERSION, namespace, key), sort_keys=True,
-                     ensure_ascii=False, separators=(',', ':')).encode()
-    digest = hashlib.sha256(raw).digest()
-    slot = int.from_bytes(digest[:2], 'big') % 512
-    path = directory / (f'search.{slot}' if namespace == 'search' else f'vector.{slot}')
-    try:
-        value = _read(path, cipher, digest)
-    except (OSError, InvalidTag, ValueError):
-        value = None
-    if value is not None:
+        return list(compute(range(len(keys))))
+    values = [None] * len(keys)
+    misses = {}
+    for i, key in enumerate(keys):
+        raw = json.dumps((_VERSION, sources.INDEX_VERSION, namespace, key), sort_keys=True,
+                         ensure_ascii=False, separators=(',', ':')).encode()
+        digest = hashlib.sha256(raw).digest()
+        slot = int.from_bytes(digest[:2], 'big') % 512
+        path = directory / (f'search.{slot}' if namespace == 'search' else f'vector.{slot}')
+        try:
+            value = _read(path, cipher, digest)
+        except (OSError, InvalidTag, ValueError):
+            value = None
+        if value is None:
+            misses[i] = path, digest
+            continue
         if namespace == 'search':
             value['rows'] = list(map(tuple, value['rows']))
             value['contracts'] = {k: tuple(v) for k, v in value['contracts'].items()}
             value['copies'] = {k: list(map(tuple, v)) for k, v in value['copies'].items()}
-        return value
-    value = compute()
-    try:
-        _write(path, cipher, digest, value)
-    except OSError:
-        pass  # другой процесс или недоступный диск не должны ломать поиск
-    return value
+        values[i] = value
+    if misses:
+        for i, value in zip(misses, compute(misses.keys()), strict=True):
+            values[i] = value
+            path, digest = misses[i]
+            try:
+                _write(path, cipher, digest, value)
+            except OSError:
+                pass  # другой процесс или недоступный диск не должны ломать поиск
+    return values
 
 
 @lru_cache(maxsize=1)

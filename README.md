@@ -82,6 +82,49 @@ grafit list                          # графы проектов в инста
 Первый `grafit up` собирает образ `grafit-embed` и **запекает в него модель** (~2 ГБ,
 разово, несколько минут). Дальше старт мгновенный.
 
+## Рабочее дерево и оркестраторы (0.3)
+
+- После правок: `grafit check-changes . --base HEAD --budget-ms 5000` или MCP
+  `grafit_check_changes`. Сравнивает новые объявления в том числе в untracked-файлах
+  между собой, с изменённым кодом и графом по форме и назначению. Смотрите `partial`,
+  причины пропусков и `unchecked`: пропуск не означает отсутствие дубля. Для одной функции
+  используйте `grafit_similar`; его `budget_ms` по умолчанию 10000. При нехватке времени
+  очередь отменяет оставшиеся пакеты, но уже запущенный вызов ONNX не прерывает.
+  `grafit_review_diff` работает из подкаталога и без графа (тогда зависимости неполны).
+- `grafit compare-projects api=../api web=../web` ищет копии между рабочими деревьями.
+  `grafit interfaces api=../api web=../web` сверяет маршруты, явные привязки портов,
+  ключи конфигурации и копии скриптов. Это статические подсказки, не проверка развёртывания.
+- Поддержаны Bash, PowerShell, AWK, jq, SQL, разделы Markdown, YAML, Dockerfile,
+  Nginx и systemd. Для слоя инструкций и автоматизации задайте `GRAFIT_AUTOMATION=1`
+  при индексации и обновлениях, в поиске — `kind=automation`. История `.opencode/tasks`
+  и `.scratch` в слой не входят. `grafit task-index ID --query слово` работает отдельно
+  по `.scratch/ID`; `grafit doc-check` ищет противоречия между комментариями и кодом.
+- `grafit active --workspace projects.json --offline` читает задачи и маски `scope.txt`
+  с исключениями. Без `--offline` добавляет графы по совпадению корня, явное поле `graph`
+  разрешает неоднозначность. Пути относительно JSON. Для другой схемы используйте
+  `--adapter map.json` или `GRAFIT_ADAPTER`: например,
+  `{"projects":"services","id":"key","path":"directory","active":"pipeline/active.json","items":"jobs","files":"scope.files"}`.
+  `grafit dashboard --format rustel --status status.json --output merged.json` принимает
+  SSE на stdin и публикует отдельный снимок, не редактируя исходный status.json.
+- `grafit list --drift --sizes --json`, `list --stale`, `list --orphan` разделяют
+  изменения кода и документации, показывают временные копии. Для межпроектного поиска
+  их нужно включить явно (`include_temporary=true`). `grafit drop NAME` и
+  `grafit auto-cleanup --days 30` показывают план; удаление — только с `--apply`.
+- `grafit instructions . --check --json` сверяет версии, `--include` выносит управляемые
+  правила в `.grafit/`. При активных задачах изменения откладываются. Проверить очередь:
+  `grafit instructions --pending --all`; применить вручную — добавить `--apply`.
+  `grafit instructions --watch --all` обслуживает очередь с явным согласием `--auto-apply`.
+  `--trailer` выдаёт строки для ручного коммита. Сам Grafit не коммитит.
+- `grafit readiness --client claude --role implementer --json` различает настройки,
+  доступность сервера и подтверждение из сессии (`--session` и `--evidence`).
+  `grafit readiness --smoke --json` запускает изолированный FalkorDB, индексацию и MCP
+  по stdio. Нужны extra `native` и локальный кэш модели (`GRAFIT_SMOKE_CACHE`,
+  `GRAFIT_SMOKE_MODEL`); без них обновление с проверкой не переключает версию.
+- `grafit analytics --project api --handoffs PATH`, `grafit handoff --project api` и
+  вкладка качества показывают причины ошибок, задержки, сигналы полезности и версии.
+  Сохранять реальные запросы для регрессий можно только по явному согласию
+  (`GRAFIT_QUERY_CORPUS=1`). `grafit regression --corpus queries.json --save before.json`,
+  затем `--baseline before.json` вместо `--save`: падение больше `--max-drop` даёт exit 1.
 ## Подключение к проекту (runbook'и)
 Пошаговые инструкции по настройке в другом проекте на той же машине:
 - **Claude Code** (полный цикл: graphify-сборка + grafit MCP + сохранение изменений в граф
