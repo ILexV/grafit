@@ -2,6 +2,13 @@
 
 ## Grafit (MCP): работа с кодом
 
+- Для длинной задачи укажи в `grafit_context` уникальную `session` (не секрет), `role` по этапу (`planner`, `implementer`, `reviewer`, `tester`), `compact=true` и реальную `model`, если известна. Учитывай единицы бюджета и оценку `cost`. В разрешённом handoff передай ID и точные проекты. `grafit_resume` читает карту в том же наборе проектов; `delta=true` в следующем контексте показывает изменения. При устаревании перепроверь исходники. Без разрешения на сохранение работай без `session`.
+- Для ошибки передай в `grafit_search` очищенный стек, исключи шум через `exclude`, при слабом результате уточни вопрос (`rewrite=true`, `rerank="auto"`). Сравни альтернативы и код, не полагайся на один score. Не передавай секреты, значения конфигурации и содержимое `.env`.
+- Перед созданием — `grafit_preflight(action="create", description=задача, file=путь)`, перед изменением — `grafit_preflight(action="modify", symbol="путь:символ")`. Не повторяй уже полученные проверки без причины. Предложения не расширяют scope и не заменяют обязательные проверки.
+- Для поля — `grafit_data_flow(source="field:OrderDto.Total")`. У `grafit_architecture_check` выбери нужные `kinds`: `fields`, `config` (только имена), `jobs`, `sql`, `boundaries` (запреты `rules` из правил проекта), `diagrams` (маски схем `diagrams`). Учитывай `partial` и пагинацию. Подтверди статические гипотезы реализацией обеих сторон.
+- Для анализа качества при разрешённой записи статистики — `grafit_assess(base=база)`; `duplicates=true` только при проверке ложных дублей. Это косвенные сигналы. Только по явной оценке пользователя: `grafit_confirm(confirmation_id, useful)` для кандидата или `grafit_feedback` для поиска. Не подтверждай автоматически.
+
+
 - Сверь рабочую копию и свежесть графа. Один вопрос — `grafit_search`, известная строка — точный поиск. Для большой задачи начни с `grafit_context(question, detail="outline")`; по пробелам сузь вопрос, запроси `evidence` для связей или `full` для кода. В `seen` передавай уже полученные `ref`. Не повторяй готовую разведку.
 - До планирования правок используй `grafit_change_plan(question)` для оценки влияния, `grafit_conventions(question)` — для аналогов и отклонений. `grafit_explain_feature` объясняет сценарий; `grafit_data_flow(source)` ведёт от точного символа к потребителям, `reverse=true` — к источникам. Уточняй `путь:символ` или `@id:…`.
 - До создания символа — `grafit_find_existing`, после — он же и `grafit_similar(symbol, file=путь)`. Перед изменением проверь `grafit_impact`, `grafit_tests`, для общих API — `grafit_risk`. `grafit_related_changes(files)` подсказывает часто сопутствующие файлы, но не разрешает их менять.
