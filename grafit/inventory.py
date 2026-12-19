@@ -212,6 +212,8 @@ def inventory(host: str, port: int, *, days: int = 30, stale: bool = False, orph
                 reasons.append("no_graph")
             if not entry:
                 reasons.append("no_meta")
+            elif not missing and entry.get("ignore_sha") != common.ignore_sha(common.load_ignore_patterns(root)):
+                reasons.append("ignore")
             if row["code_files"]:
                 reasons.append("code")
             elif row["code_files"] is None and common.is_stale(f):
@@ -235,7 +237,7 @@ def add_list_args(parser):
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--orphan", action="store_true", help="только графы без каталога исходников")
     scope.add_argument("--all", action="store_true", help="включить недоступные и незарегистрированные графы")
-    parser.add_argument("--stale", action="store_true", help="давно не собраны, изменён код или нет графа/метаданных")
+    parser.add_argument("--stale", action="store_true", help="давно не собраны, изменены код или шаблоны игнора, нет графа/метаданных")
     parser.add_argument("--days", type=int, default=30, help="возраст сборки для --stale, дней (30)")
     parser.add_argument("--drift", action="store_true", help="отставание кода и документации, коммиты и файлы")
     parser.add_argument("--sizes", action="store_true", help="память БД, файлы графов и общие кэши")

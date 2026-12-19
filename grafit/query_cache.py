@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from . import common, sources
 
-_VERSION = 1  # менять при изменении формата, алгоритма ранжирования или эмбеддингов
+_VERSION = 2  # менять при изменении формата, алгоритма ранжирования или эмбеддингов
 _TTL = 900
 _MAX_BYTES = 64 * 1024
 _JOURNAL_BYTES = 1024 * 1024

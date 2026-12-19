@@ -41,7 +41,26 @@ def run(*words):
 
 def register(name, root, days=0, **extra):
     common.register(name, root)
+    extra.setdefault("ignore_sha", common.ignore_sha(common.load_ignore_patterns(root)))
     common.save_meta(name, root=str(root), built_at=(datetime.now() - timedelta(days=days)).isoformat(), **extra)
+
+
+def test_ignore_drift_without_code_changes(store, tmp_path, capsys):
+    store[0].add("demo")
+    register("demo", tmp_path)
+    ignore = tmp_path / ".graphifyignore"
+    ignore.write_text("# comment only\n")
+    run("list", "--stale", "--json")
+    assert json.loads(capsys.readouterr().out)["projects"] == []
+
+    ignore.write_text("generated/\n")
+    run("list", "--drift", "--json")
+    row, = json.loads(capsys.readouterr().out)["projects"]
+    assert row["stale"] and row["reasons"] == ["ignore"]
+    run("list", "--drift")
+    assert "stale: ignore" in capsys.readouterr().out
+    run("list", "--stale", "--json")
+    assert [r["name"] for r in json.loads(capsys.readouterr().out)["projects"]] == ["demo"]
 
 
 def test_listing_distinguishes_orphan_old_and_unreachable(store, tmp_path, capsys):

@@ -208,7 +208,7 @@ def _quality(top, evidence, query, vdist, bg, limits):
         return "weak"
     if quality == "strong" and not query.supports(e, dist, bg):
         return "weak"
-    if quality == "none" and (e.name or len(e.body) >= 2 or (e.body and len(query.concepts) == 1)):
+    if quality == "none" and (e.named_file or e.name or len(e.body) >= 2 or (e.body and len(query.concepts) == 1)):
         return "weak"
     return quality
 

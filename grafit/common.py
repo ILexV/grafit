@@ -1171,8 +1171,10 @@ def kind_matches(sf: str | None, ft: str | None, kind: str) -> bool:
             return (language(path) in {"Bash", "PowerShell", "AWK", "jq", "Dockerfile", "systemd"}
                     or name in {"makefile", "jenkinsfile", "justfile"}
                     or (name.endswith((".yaml", ".yml")) and name.startswith(("compose.", "docker-compose.")))
-                    or (ft == "code" and any(p in {"scripts", "deploy", "ci", "hooks", "automation"}
-                                              for p in path.split("/")[:-1])))
+                    # Корневой hooks/ — автоматизация, src/hooks/ — не признак скрипта.
+                    or (ft == "code" and (path.removeprefix("./").startswith("hooks/")
+                                          or any(p in {"scripts", "deploy", "ci", "automation"}
+                                                 for p in path.split("/")[:-1]))))
     is_test = is_test_path(sf)
     if kind == "tests":
         return is_test

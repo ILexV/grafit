@@ -30,7 +30,7 @@ def _manual(case):
         return '' if case['file'] and case['line'] else 'Для проверки контракта нужны файл и строка.'
     if category == 'false_negative' and tool == 'grafit_explain':
         return '' if case['file'] and case['symbol'] else 'Для точного поиска нужны файл и символ.'
-    if category in ('ranking', 'false_negative') and tool in _SEARCH:
+    if category in ('ranking', 'false_negative', 'false_positive') and tool in _SEARCH:
         if not (case['file'] or case['node_id'] or case['symbol']):
             return 'Нужен ожидаемый файл, символ или node_id.'
         if not case['question']:
@@ -199,11 +199,16 @@ class _Replay:
                          and (not case['node_id'] or node['id'] == case['node_id']))
             return _result(not found, 'Найдено точное объявление.' if found else
                            'Объявление есть в исходнике, но не найдено по точному имени.', indexed=bool(nodes))
+        unwanted = case['category'] == 'false_positive'
         if not nodes:
+            if unwanted:
+                return _result(None, 'Узел отсутствует в графе; исключение из выдачи не проверено.',
+                               indexed=False, rank=None)
             return _result(True, 'Исходник подтверждён, ожидаемого узла в актуальном графе нет.',
                            indexed=False, rank=None)
         common.use_layers(name)
-        if not any(common.kind_matches(file, node[2], case['kind']) for node in nodes):
+        # Для нежелательного результата выход из области поиска может быть самим исправлением.
+        if not unwanted and not any(common.kind_matches(file, node[2], case['kind']) for node in nodes):
             return _result(None, 'Файл не входит в выбранную область поиска.')
         model, cfg = self.model
         common.check_vectors(name, cfg, meta)
@@ -220,6 +225,14 @@ class _Replay:
                      and (not symbol or nav._bare(row[1]) == symbol)
                      and (not case['node_id'] or row[0] == case['node_id'])), None)
         position = f'позиция {rank}' if rank else f'нет среди первых {depth}'
+        if unwanted:
+            limit = case['rank']
+            if not rows or (rank is None and len(rows) < limit and result.get('more')):
+                return _result(None, 'Выдача пуста или неполна; исключение результата не подтверждено.',
+                               indexed=True, rank=None)
+            return _result(rank is not None and rank <= limit,
+                           f'Проверено только присутствие в топ-{limit}: {position}. '
+                           'Смысловая релевантность не оценивалась.', indexed=True, rank=rank)
         return _result(not rank or rank > case['rank'],
                        f"Исходник и узел подтверждены; {position}, ожидается топ-{case['rank']}.",
                        indexed=True, rank=rank)

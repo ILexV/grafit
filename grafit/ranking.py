@@ -194,6 +194,7 @@ class Evidence:
     implementation: bool
     origin: float = 0.
     script_file: bool = False
+    named_file: bool = False
 
     @property
     def body(self):
@@ -216,8 +217,9 @@ class Query:
         self.error = error[1].casefold() if error else ''
         self.message = (error[2] or '').strip().casefold() if error else ''
         self.groups = list(_domain_groups(question, dictionary or {}))
-        self.script_files = {name for name in re.findall(r'(?<![\w.-])[\w.-]+\.\w+', question.casefold())
-                             if extractors.language(name) in _SCRIPT_LANGUAGES}
+        self.files = {name for name in re.findall(r'(?<![\w.-])[\w.-]+\.\w+', question.casefold())
+                      if extractors.language(name) or name[name.rfind('.'):] in common.CODE_EXTENSIONS}
+        self.script_files = {name for name in self.files if extractors.language(name) in _SCRIPT_LANGUAGES}
         raw = re.findall(r'\w+', question)
         self.identifiers = {w.lower() for w in raw if w.isascii() and len(w) >= 2
                             and (len(raw) == 1 or '_' in w or _CAMEL.search(w))}
@@ -305,15 +307,20 @@ class Query:
         implementation = (row[2] == 'code' and not auxiliary and
                           bool(script or _IMPLEMENTATION.match(body) or
                                (row[1].endswith(')') and ('{' in body or '=>' in body))))
-        script_file = False
-        # Совпадения только по общему глаголу («проверить») для бонуса за файл мало.
-        if script and (exact or name - self.actions):
+        script_file = named_file = False
+        if self.files or script:
             file = sf.replace('\\', '/').rsplit('/', 1)[-1].casefold()
-            script_file = (file in self.script_files if self.script_files
-                           else file.rsplit('.', 1)[0] in self.alias)
+            # У кода верхнего уровня нет имени функции. Поднимаем сам файл и
+            # его обзор, но не все параметры и произвольные функции из него.
+            if file in self.files:
+                named_file = (row[1].casefold() in (file, file + ' script')
+                              or (not row[0].startswith('safe:param:') and
+                                  (exact or bool((name | freq.keys()) - self.actions - set(_words(file))))))
+            elif script and not self.script_files and (exact or name - self.actions):
+                script_file = file.rsplit('.', 1)[0] in self.alias
         origin = self._origin(row, label, body) if self.frames or self.error else 0.
         return Evidence(name, name | freq.keys(), path, freq, len(words), exact, auxiliary,
-                        implementation, origin, script_file)
+                        implementation, origin, script_file, named_file)
 
     def rerank(self, evidence, scores, reasons, links):
         """RRF уже в scores. Сигналы ограничены, чтобы редкое слово не вытеснило весь топ."""
@@ -347,9 +354,11 @@ class Query:
                 score += .16
             elif self.actions:
                 score *= .78
-            if e.script_file:
-                # Выбрать нужную копию функции до свёртки, даже если ANN нашёл только другую.
-                score += 1.25 if self.script_files else .45
+            if e.named_file:
+                score += 2.5
+                why.append('точное имя файла')
+            elif e.script_file:
+                score += .45
                 why.append('имя скрипта')
             elif e.path - e.hits:
                 score += .08

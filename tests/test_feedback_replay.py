@@ -111,16 +111,12 @@ def test_stale_snapshot_is_not_a_search_regression(repo):
     assert 'private billing query' not in json.dumps(result) + json.dumps(replay.corpus())
 
 
-@pytest.mark.parametrize('selector', [{'node_id': 'right'}, {'file': 'billing.py'}, {'symbol': 'invoice'},
-                                      {'file': 'billing.py', 'symbol': 'invoice', 'node_id': 'right'}])
-def test_exact_search_rank_uses_real_discovery_without_user_votes(repo, monkeypatch, selector):
+@pytest.fixture
+def search_replay(repo, monkeypatch):
     from grafit import query_cache, search
 
     (repo / 'billing.py').write_text('def invoice(): return 1')
     _snapshot(repo)
-    feedback.report('sample', 'search', 'ranking', 'Too low in results', question='billing calculation',
-                    rank=1, **selector)
-    case = feedback.cases()[0]
 
     class Graph(FakeGraph):
         def query(self, q, params=None):
@@ -140,6 +136,16 @@ def test_exact_search_rank_uses_real_discovery_without_user_votes(repo, monkeypa
     monkeypatch.setattr(search, 'embed_query', lambda *_: [0.])
     monkeypatch.setenv('GRAFIT_OFFLINE', '1')
     monkeypatch.setattr(query_cache, 'confirmed', lambda *_: pytest.fail('user votes leaked into regression'))
+    return check, graph
+
+
+@pytest.mark.parametrize('selector', [{'node_id': 'right'}, {'file': 'billing.py'}, {'symbol': 'invoice'},
+                                      {'file': 'billing.py', 'symbol': 'invoice', 'node_id': 'right'}])
+def test_exact_search_rank_uses_real_discovery_without_user_votes(repo, search_replay, selector):
+    check, graph = search_replay
+    feedback.report('sample', 'search', 'ranking', 'Too low in results', question='billing calculation',
+                    rank=1, **selector)
+    case = feedback.cases()[0]
     result = check.check(case)
     assert result['rank'] == 2 and result['reproduced'] and result['indexed']
     assert check.check(dict(case, rank=2))['reproduced'] is False
@@ -150,6 +156,42 @@ def test_exact_search_rank_uses_real_discovery_without_user_votes(repo, monkeypa
     assert 'billing calculation' not in str(result)
     (repo / 'billing.py').write_text('\"\"\"\\ndef invoice(): return 1\\n\"\"\"')
     assert check.check(dict(case, file='billing.py', symbol='invoice', node_id=''))['reproduced'] is None
+
+
+@pytest.mark.parametrize('tool, selector', [('search', {'file': 'billing.py'}),
+                                            ('find_existing', {'node_id': 'right'})])
+def test_unwanted_search_hit_tracks_presence_across_upgrades(search_replay, monkeypatch, tool, selector):
+    check, graph = search_replay
+    monkeypatch.setattr(replay, '_batch', lambda cases, *_: [check.check(c) for c in cases])
+    issue = feedback.report('sample', tool, 'false_positive', 'Unexpected result', rank=2,
+                            question='billing calculation', **selector)['id']
+    result = replay.verify()['results'][0]
+    assert result['status'] == 'confirmed' and result['rank'] == 2
+    assert 'релевантность не оценивалась' in result['reason']
+    assert 'billing calculation' not in str(result)
+    assert replay.corpus()['items'][0]['id'] == issue
+    case = feedback.cases()[0]
+    assert check.check(dict(case, rank=1))['reproduced'] is False
+    assert check.check(dict(case, kind='automation'))['reproduced'] is None
+
+    # The target still exists, but no longer belongs to the reported search layer.
+    monkeypatch.setattr(replay, '__version__', '99.0.0')
+    original = graph.nodes[-1]
+    graph.nodes[-1] = ('right', 'invoice()', 'document', 'billing.py', 'L1', .05)
+    assert replay.verify(upgrade=True)['fixed'] == 1
+    monkeypatch.setattr(replay, '__version__', '99.0.1')
+    graph.nodes.pop()
+    assert replay.verify(upgrade=True)['unverified'] == 1
+    assert feedback.cases()[0]['status'] == 'fixed'
+    graph.nodes.append(original)
+    assert replay.verify(upgrade=True)['regressions'] == 1
+
+
+def test_unspecified_false_positive_is_manual(repo):
+    feedback.report('sample', 'search', 'false_positive', 'No target', question='billing calculation')
+    feedback.report('sample', 'find_existing', 'false_positive', 'No query', file='billing.py')
+    assert replay.verify()['unverified'] == 2
+    assert not replay.corpus()['items']
 
 
 def test_slow_verification_cannot_overwrite_a_human_decision_or_new_report(repo, monkeypatch):

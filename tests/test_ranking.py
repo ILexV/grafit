@@ -104,6 +104,22 @@ def test_script_function_beats_parameter_and_prefers_installation_over_other_cop
     assert result['rows'][0][0] == 'copy' and result['quality'] == 'strong'
 
 
+def test_explicit_filename_promotes_top_level_code_without_a_matching_function():
+    nodes = [(str(i), f'check_key_{i}()', 'code', f'other{i}.sh', 'L2', .10 + i / 1000) for i in range(8)]
+    nodes.append(('script', 'install.sh script', 'code', 'scripts/install.sh', 'L1', .22))
+    result = search.search_ex(FakeGraph(nodes), [0.], 'проверка ключа в Install.sh', kind='automation')
+    assert 'script' in [row[0] for row in result['rows'][:5]]
+
+
+def test_automation_distinguishes_react_hooks_from_script_hooks():
+    graph = FakeGraph([('ui', 'useState()', 'code', 'frontend/src/hooks/useState.ts', 'L1', .10),
+                       ('root', 'check()', 'code', 'hooks/check.ts', 'L1', .11),
+                       ('ci', 'test()', 'code', 'ci/hooks/test.ts', 'L1', .12),
+                       ('sh', 'run()', 'code', 'tools/hooks/run.sh', 'L1', .13)])
+    assert {row[0] for row in search.search(graph, [0.], 'hooks', kind='automation')} == {'root', 'ci', 'sh'}
+    assert search.search(graph, [0.], 'useState', kind='frontend')[0][0] == 'ui'
+
+
 def test_explicit_interface_is_not_replaced_by_implementation():
     graph = FakeGraph([('impl', 'ReportService', 'code', 'src/ReportService.cs', 'L2', .14),
                        ('api', 'IReportService', 'code', 'src/IReportService.cs', 'L5', .19)])
