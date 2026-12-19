@@ -33,7 +33,7 @@ class _Site(NamedTuple):
     line: int
     method: str = ""
     fields: tuple[_Field, ...] | None = None
-    authority: tuple[bytes, int] | None = None
+    authority: tuple[bytes, int | None] | None = None
     client: tuple[str, str] | None = None
     # None для регистрозависимых путей, () для ASP.NET без ограничения версии.
     api_versions: tuple[str, ...] | None = None
@@ -67,11 +67,12 @@ _PY = re.compile(r'''\#[^\n]*|"""[\s\S]*?"""|''' + r"'''[\s\S]*?'''|" + _QUOTED)
 _VERBS = "get|post|put|delete|patch|head|options"
 _CALL = re.compile(
     rf"(?P<decorator>[@\[])?\b(?:(?P<owner>\w+)\s*\.\s*)?"
-    rf"(?P<fn>(?:map|http)?(?:{_VERBS})(?:Mapping|(?:AsJson|FromJson|String|Stream|ByteArray)?Async)?|"
+    rf"(?P<fn>(?:map|http)?(?:{_VERBS})(?:Mapping|(?:AsJson|FromJson|Json|String|Stream|ByteArray)?Async)?|"
     r"route|axios|request|\w*fetch|api|authSnapshotRead|emit|publish|subscribe|on|once|"
     r"SendAsync|SubscribeMessage|addEventListener|HttpRequestMessage|MapHealthChecks)\b"
     r"(?:\s*<[^;()]{1,200}>)?\s*\(\s*"
-    rf"(?:HttpMethod\.(?P<verb>{_VERBS})\s*,\s*)?(?P<arg>[$@f]?\x01|\{{|\w+\b)", re.I)
+    rf"(?:HttpMethod\.(?P<verb>{_VERBS})\s*,\s*)?"
+    r"(?:string\.Create\(\s*CultureInfo\.InvariantCulture\s*,\s*)?(?P<arg>[$@f]?\x01|\{|\w+\b)", re.I)
 _OPTION = re.compile(r"\b(method|url|baseURL)\s*:\s*(\x01|\w+)", re.I)
 _ARGUMENT = re.compile(r"[][(){},]")
 _CONFIG = re.compile(r"\s*(\{)")
@@ -267,9 +268,9 @@ def _host(name):
 
 
 def _authority(raw):
-    match = re.match(r'^(?:https?:)?//([\w.-]+|\[::1\]|[+*]):(\d{1,5})(?=[/?#]|$)', raw, re.I)
-    if match and 0 < int(match[2]) <= 65535:
-        return _host(match[1]), int(match[2])
+    match = re.match(r'^(?:https?:)?//([\w.-]+|\[::1\]|[+*])(?::(\d{1,5}))?(?=[/?#]|$)', raw, re.I)
+    if match and (match[2] is None or 0 < int(match[2]) <= 65535):
+        return _host(match[1]), int(match[2]) if match[2] else None
     return None
 
 
@@ -399,7 +400,7 @@ def _calls(rel, code, strings, pairs, line):
             imports[name] = (posixpath.splitext(rel)[0], name)
     for binding in re.finditer(r'\b(?:app\.Run(?:Async)?|Urls\.Add|UseUrls)\s*\(\s*(\x01)', code):
         for url in strings[binding.start(1)].split(';'):
-            if authority := _authority(url.strip()):
+            if (authority := _authority(url.strip())) and authority[1] is not None:
                 yield _Site("binding", "", line(binding.start()), authority=authority)
     for binding in re.finditer(r'\b(?:ListenAnyIP|ListenLocalhost|app\.listen)\s*\(\s*(\d{1,5})\s*[,)]', code):
         if 0 < int(binding[1]) <= 65535:
@@ -497,7 +498,7 @@ def _calls(rel, code, strings, pairs, line):
         else:
             if not route and not _HTTP_OWNER.search(owner) and owner not in imports:
                 continue  # Map.get, кэш, словарь и т.п.
-            method = re.sub(r"^(?:http|map)|(?:mapping|(?:asjson|fromjson|string|stream|bytearray)?async)$", "", fn)
+            method = re.sub(r"^(?:http|map)|(?:mapping|(?:asjson|fromjson|json|string|stream|bytearray)?async)$", "", fn)
         if not re.fullmatch(_VERBS, method, re.I):
             continue
         if not route:
@@ -710,6 +711,28 @@ def _jsx_brackets(code):
             yield token
 
 
+_READ_CONTEXT = re.compile(r"\bclass\s+(\w+)Read(?:Only)?DbContext\b[^;{}]{0,512}:\s*DbContext\b")
+
+
+def _ef_tables(code, strings, pairs, line):
+    """Explicit schema-qualified mappings only, scoped to the EF context or builder."""
+    from ._field_lineage import _BUILDER, _TO_TABLE
+
+    for role, pattern in (("ef_read", _READ_CONTEXT), ("ef_table", _BUILDER)):
+        for scope in pattern.finditer(code):
+            brace = code.find("{", scope.end(), scope.end() + 128)
+            if brace not in pairs:
+                continue
+            for match in _TO_TABLE.finditer(code, brace, pairs[brace]):
+                table = strings[match.start(1)]
+                schema = strings.get(match.start(2), "")
+                if not (_DESTINATION.fullmatch(table) and _DESTINATION.fullmatch(schema)):
+                    continue
+                if role == "ef_read" and scope[1].lower() != schema.lower().replace("_", ""):
+                    continue
+                yield _Site(role, table, line(match.start()), schema)
+
+
 def _extract(rel: str, text: str) -> tuple[_Site, ...]:
     strings = {}
     code = _mask(rel, text.replace("\x01", " "), strings)
@@ -754,6 +777,8 @@ def _extract(rel: str, text: str) -> tuple[_Site, ...]:
     if stack and rel.endswith((".cs", ".ts", ".js", ".tsx")):
         sites.append(_Site("invalid", "", line(stack[0])))
     sites.extend(_calls(rel, code, strings, pairs, line))
+    if rel.endswith(".cs") and "ToTable" in code and not common.is_test_path(rel):
+        sites.extend(_ef_tables(code, strings, pairs, line))
     if rel.endswith(_SCRIPT):
         from ._spa import evidence
         sites.extend(evidence(_Site, rel, code, strings, pairs, line, sites))

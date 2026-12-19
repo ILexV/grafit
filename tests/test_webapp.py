@@ -90,6 +90,89 @@ def test_registry_is_durable_scoped_and_replays_only_new_events(projects, tmp_pa
     assert event['id'] > offset and event['type'] == 'task_removed' and event['task_id'] == 'url'
 
 
+def test_map_does_not_promote_contract_name_collisions_to_dependencies(projects):
+    (projects['shop'] / 'client.ts').write_text('bus.emit("error", err); bus.emit("ready");\n'
+                                               'import {ErrorMessage} from "./shared";\n'
+                                               'fetch("/health"); fetch("https://external.invalid/health");')
+    (projects['docs'] / 'shared.ts').write_text('worker.on("error", fail); worker.on("ready", start);\n'
+                                               'export interface ErrorMessage { text: string }\n'
+                                               'app.get("/health", check);')
+    (projects['shop'] / 'client.test.ts').write_text('fetch("http://docs/health");')
+    ws = web_service.Workspace('ui', ['shop', 'docs'])
+    assert {row['relation'] for row in web_service.contracts.links(projects)} == {'dto', 'ws', 'http'}
+    assert ws.project_map() == {'nodes': [{'name': 'shop'}, {'name': 'docs'}], 'edges': []}
+
+
+def test_map_requires_address_and_route_and_counts_broker_subscribers_as_consumers(projects):
+    (projects['shop'] / 'client.ts').write_text('const api = axios.create({baseURL:"https://docs/api"});\n'
+                                               'api.get("/pages/1"); fetch("http://127.0.0.1:8080/api/pages/2");\n'
+                                               'fetch("http://docs:8081/api/pages/3"); fetch("http://docs/missing");\n'
+                                               'app.get("/api/pages/1", local); consumer.subscribe("docs.published");')
+    (projects['docs'] / 'api.ts').write_text('app.get("/api/pages/:id", show); app.listen(8080);\n'
+                                            'producer.send("docs.published", event);')
+    (projects['docs'] / 'Program.cs').write_text('app.Run("http://docs:8080");')
+    ws = web_service.Workspace('ui', ['shop', 'docs'])
+    assert ws.project_map()['edges'] == [
+        {'source': 'shop', 'target': 'docs', 'label': 'http', 'count': 2},
+        {'source': 'shop', 'target': 'docs', 'label': 'kafka', 'count': 1}]
+    # Another project listening on the same local port makes that address ambiguous.
+    (projects['shop'] / 'server.ts').write_text('app.listen(8080);')
+    assert ws.project_map()['edges'] == [
+        {'source': 'shop', 'target': 'docs', 'label': 'http', 'count': 1},
+        {'source': 'shop', 'target': 'docs', 'label': 'kafka', 'count': 1}]
+
+
+def test_map_matches_named_http_clients_only_with_remote_method_and_route(projects):
+    (projects['docs'] / 'api.cs').write_text('app.MapGet("/pages/{id}", Read); app.MapGet("/local", Local);')
+    (projects['shop'] / 'DocsQueryClient.cs').write_text('''
+        await http.GetJsonAsync<Page>(string.Create(CultureInfo.InvariantCulture, $"pages/{id:D}"), ct);
+        await http.GetAsync("https://other.invalid/pages/1");
+        await http.PostAsync("/pages/1", data);
+        await http.GetAsync("/local");
+        app.MapGet("/local", Read);
+    ''')
+    (projects['shop'] / 'DocstoreClient.cs').write_text('await http.GetAsync("/pages/1");')
+    ws = web_service.Workspace('ui', ['shop', 'docs'])
+    assert ws.project_map()['edges'] == [{'source': 'shop', 'target': 'docs', 'label': 'http', 'count': 1}]
+
+
+def test_map_matches_read_context_to_owner_by_schema_and_distinct_tables(projects):
+    (projects['shop'] / 'Reports.cs').write_text('''
+        class DocsReadDbContext(DbContextOptions<DocsReadDbContext> options) : DbContext(options) {
+            void Map() {
+                b.ToTable("pages", "Docs");
+                b.ToTable("pages", "Docs");
+                b.ToTable("authors", "Docs");
+                b.ToTable("drafts", "Docs");
+                b.ToTable("notes", "Docs");
+                b.ToTable("events", "Docs");
+                b.ToTable("users", "public");
+                b.ToTable("roles");
+                // b.ToTable("comments", "Docs");
+            }
+        }
+        class OtherReadDbContext : DbContext { void Map() { b.ToTable("comments", "Docs"); } }
+    ''')
+    config = projects['docs'] / 'Tables.cs'
+    config.write_text('''
+        void Configure(EntityTypeBuilder<Page> b) {
+            b.ToTable("pages", "Docs");
+            b.ToTable("authors", "Docs");
+            b.ToTable("drafts", "Other");
+            b.ToTable("comments", "Docs");
+            b.ToTable("users", "public");
+            b.ToTable("roles");
+        }
+        void Unrelated() { b.ToTable("notes", "Docs"); }
+    ''')
+    (projects['docs'] / 'EventsTests.cs').write_text(
+        'void Configure(EntityTypeBuilder<Event> b) { b.ToTable("events", "Docs"); }')
+    ws = web_service.Workspace('ui', ['shop', 'docs'])
+    assert ws.project_map()['edges'] == [{'source': 'shop', 'target': 'docs', 'label': 'db', 'count': 2}]
+    config.unlink()
+    assert ws.project_map()['edges'] == []
+
+
 def test_ui_enforces_host_cookie_origin_and_preview(projects, monkeypatch):
     ui = web_service.Workspace('ui', ['shop'])
     app = webapp.create_app(ui=ui)

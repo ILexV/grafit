@@ -10,7 +10,7 @@ import re
 from threading import Lock
 import time
 
-from . import common, contracts, pipeline
+from . import common, contracts, interfaces, pipeline
 
 _INDEX_FIELDS = ('nodes', 'edges', 'short', 'built_at', 'model')
 
@@ -155,8 +155,7 @@ class Workspace:
         return data
 
     def project_map(self):
-        edges = Counter((r['source']['project'], r['target']['project'], r['relation'])
-                        for r in contracts.links(self.roots) if r['source']['project'] != r['target']['project'])
+        edges = Counter(interfaces.project_dependencies(self.roots))
         return {'nodes': [{'name': name} for name in self.roots],
                 'edges': [{'source': a, 'target': b, 'label': label, 'count': count}
                           for (a, b, label), count in sorted(edges.items())]}

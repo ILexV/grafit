@@ -275,11 +275,15 @@ function drawMap(data) {
   for (const edge of data.edges) {
     const source = points.get(edge.source), target = points.get(edge.target);
     if (!source || !target || source === target) continue;
-    source.outgoing.push(edge);
-    target.incoming.push(edge);
     const pair = JSON.stringify([source.name, target.name]);
-    if (!links.has(pair)) links.set(pair, {source, target, labels: []});
-    links.get(pair).labels.push(`${edge.label} × ${edge.count ?? 1}`);
+    let link = links.get(pair);
+    if (!link) {
+      link = {source, target, labels: []};
+      links.set(pair, link);
+      source.outgoing.push(link);
+      target.incoming.push(link);
+    }
+    link.labels.push(edge.label === 'db' ? `БД · таблиц: ${edge.count}` : `${edge.label} × ${edge.count ?? 1}`);
   }
   graph = {points, links};
   const degree = p => p.incoming.length + p.outgoing.length;
@@ -312,7 +316,7 @@ function drawMap(data) {
     };
     nodes.append(node);
   });
-  $('#totals').replaceChildren(el('strong', '', `Проектов: ${points.size}`), el('span', '', `Связей: ${data.edges.length}`));
+  $('#totals').replaceChildren(el('strong', '', `Проектов: ${points.size}`), el('span', '', `Связей: ${links.size}`));
   for (const link of links.values()) {
     const {source: a, target: b} = link;
     const dx = b.x - a.x, dy = b.y - a.y;
@@ -357,10 +361,11 @@ function highlightMap() {
   for (const [key, label, peer] of [['outgoing', 'Зависит от', 'target'], ['incoming', 'Потребители', 'source']]) {
     const edges = chosen[key];
     inspector.append(el('h3', '', `${label} · ${edges.length}`));
-    if (!edges.length) inspector.append(text('Связи не найдены'));
+    if (!edges.length) inspector.append(text('Нет подтверждений в коде'));
     for (const edge of edges) {
-      inspector.append(el('div', 'relation', button(edge[peer], () => selectProject(edge[peer])),
-        badge(`${edge.label} × ${edge.count ?? 1}`, key === 'incoming' ? 'good' : '')));
+      const name = edge[peer].name;
+      inspector.append(el('div', 'relation', button(name, () => selectProject(name)),
+        ...edge.labels.map(label => badge(label, key === 'incoming' ? 'good' : ''))));
     }
   }
   inspector.scrollTop = 0;

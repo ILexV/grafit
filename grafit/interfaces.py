@@ -66,8 +66,80 @@ def _compose_ports(text, loc, ports):
                         ports[loc.project, host][int(match[1])] = address
 
 
+def _http_provider(index, site, source, services, listeners, clients):
+    if site.authority:
+        host, port = site.authority
+        if port is not None and host in listeners:
+            candidates = listeners[host].get(port)
+        else:
+            candidates = services.get(host)
+    elif not site.absolute and source.file.endswith('Client.cs'):
+        # DataBusQueryClient → data_bus, but never BillingClient → bi.
+        # Never override an explicit external URL or a matching local route.
+        if c._candidates((index,), site)[1]:
+            return None
+        stem = Path(source.file).stem
+        lower = stem.lower()
+        candidates = [provider for prefix, provider in clients
+                      if lower.startswith(prefix) and stem[len(prefix):len(prefix) + 1].isupper()]
+    else:
+        return None
+    if not candidates or len(candidates) != 1:
+        return None
+    provider, = candidates
+    if provider is index:
+        return None
+    _, matches = c._candidates((provider,), site)
+    if any(not common.is_test_path(loc.file) for _, loc in matches):
+        return provider
+    return None
+
+
+def project_dependencies(roots: dict[str, Path]):
+    """Consumer → provider. A matching path, event or type alone cannot identify a project."""
+    indexes = [c._index(name, root) for name, root in roots.items()]
+    clients = [(index.project.replace('_', ''), index) for index in indexes]
+    services = defaultdict(set)
+    listeners = defaultdict(lambda: defaultdict(set))
+    for index in indexes:
+        name = index.project
+        aliases = {c._host(alias) for alias in (name, name.replace('_', '-'), roots[name].name)}
+        aliases.difference_update(_LOCAL | _ANY)
+        for alias in aliases:
+            services[alias].add(index)
+        for binding, loc in index.targets.get(('binding', '', ''), ()):
+            if common.is_test_path(loc.file):
+                continue
+            host, port = binding.authority
+            addresses = _LOCAL | aliases if host in _ANY else _LOCAL if host in _LOCAL else (host,)
+            for address in addresses:
+                listeners[address][port].add(index)
+
+    for index in indexes:
+        # One edge per distinct mapped table, not per occurrence of ToTable.
+        for role, table, schema in index.targets:
+            if role != 'ef_read':
+                continue
+            key = schema.lower().replace('_', '')
+            owners = [provider for name, provider in clients
+                      if name == key and ('ef_table', table, schema) in provider.targets]
+            if len(owners) == 1 and owners[0] is not index:
+                yield index.project, owners[0].project, 'db'
+        for site, source in index.resolved_sources():
+            if site.role == 'call' and not common.is_test_path(source.file):
+                provider = _http_provider(index, site, source, services, listeners, clients)
+                if provider is not None:
+                    yield index.project, provider.project, 'http'
+            elif site.role in c._BROKERS and site.method != 'message' and not common.is_test_path(source.file):
+                # Broker subscriptions consume a publisher, not the other way around.
+                relation, matches = c._candidates(indexes, site)
+                for consumer in {loc.project for _, loc in matches if not common.is_test_path(loc.file)}:
+                    if consumer != index.project:
+                        yield consumer, index.project, relation
+
+
 def _authority_issue(site, matches, ports):
-    if not site.authority:
+    if not site.authority or site.authority[1] is None:
         return None
     host, port = site.authority
     bindings = {loc.project: ports.get((loc.project, host)) for _, loc in matches}
