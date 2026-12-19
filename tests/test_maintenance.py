@@ -5,7 +5,7 @@ import zipfile
 
 import pytest
 
-from grafit import _archives, _lifecycle, common, installer, maintenance, sources
+from grafit import _archives, _lifecycle, _mcp_runtime, common, installer, maintenance, sources
 
 
 @pytest.fixture
@@ -199,6 +199,7 @@ def test_doctor_continues_after_service_errors_without_leaking_settings(home, mo
     root = project(home)
     (root / '.mcp.json').write_text('{invalid')
     common.update_config(embed_url='http://127.0.0.1:6401', private='never-print')
+    monkeypatch.setattr(_mcp_runtime.psutil, 'process_iter', lambda: iter(()))
     monkeypatch.setattr(_lifecycle, 'containers', lambda: {})
     monkeypatch.setattr(common, '_probe_embed', lambda *a: {'model': 'wrong', 'status': 'ok'})
 
@@ -213,6 +214,29 @@ def test_doctor_continues_after_service_errors_without_leaking_settings(home, mo
     assert 'never-print' not in text
     errors = {c['component'] for c in json.loads(text)['checks'] if c['status'] == 'error'}
     assert {'graphs', 'model', 'mcp:repo:claude'} <= errors
+
+
+def test_doctor_warns_about_live_older_mcp_without_failing(home, monkeypatch, capsys):
+    from grafit import cli, native
+    common.save_config({'model': 'demo-e5', 'dim': 2, 'is_e5': True, 'embed_url': 'http://127.0.0.1:6401'})
+    monkeypatch.setattr(_lifecycle, 'containers', lambda: {})
+    monkeypatch.setattr(native, 'status', lambda: {})
+    monkeypatch.setattr(common, '_probe_embed', lambda url: {'status': 'ok', 'dim': 2, 'model': 'demo-e5',
+                                                            'fastembed': cli.PINNED_FASTEMBED})
+    monkeypatch.setattr(maintenance.metadata, 'version', lambda package: cli.PINNED_FASTEMBED)
+    monkeypatch.setattr(common, 'connect', lambda *args: None)
+    monkeypatch.setattr(_archives, 'live_graphs', lambda db: set())
+    proc = _mcp_runtime.psutil.Process()
+    monkeypatch.setattr(_mcp_runtime.psutil, 'process_iter', lambda: iter([proc]))
+    monkeypatch.setattr(_mcp_runtime, '__version__', '0.0.1')
+    with _mcp_runtime.registered():
+        run('doctor', '--json')
+        data = json.loads(capsys.readouterr().out)
+        check, = (c for c in data['checks'] if c['component'] == 'mcp-runtime')
+        assert data['ok'] and check['status'] == 'warning'
+        assert '0.0.1' in check['message'] and f'PID {proc.pid}' in check['message']
+        run('doctor')
+        assert check['message'] in capsys.readouterr().out
 
 
 def test_update_instructions_previews_and_preserves_manual_rules_without_an_index(home, tmp_path, monkeypatch, capsys):

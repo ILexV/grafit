@@ -3,12 +3,13 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from hashlib import blake2b
+from itertools import combinations
 import json
 import os
 from pathlib import Path
 import re
 
-from . import common, contracts as c
+from . import _http_policy, _spa, common, contracts as c
 
 
 _KEY = r'[A-Za-z_][\w.-]*(?::[\w.-]+)*'
@@ -83,7 +84,7 @@ def _authority_issue(site, matches, ports):
     return {'kind': 'http_port_mismatch', 'port': port, 'bindings': expected[:8]}
 
 
-def _http(indexes, ports):
+def _http(indexes, ports, policies):
     for index in indexes:
         for binding, loc in index.targets.get(('binding', '', ''), ()):
             host, port = binding.authority
@@ -92,19 +93,23 @@ def _http(indexes, ports):
                 ports[index.project, h].setdefault(port, loc)
     verbs = {method for index in indexes for method, _ in index.routes}
     for index in indexes:
+        routes = None
         calls = (item for item in index.resolved_sources() if item[0].role == 'call')
         for site, loc in sorted(calls, key=lambda item: item[1]):
             matches = c._candidates(indexes, site)[1]
-            if matches:
-                if issue := _authority_issue(site, matches, ports):
-                    yield dict(issue, source=loc._asdict(), method=site.method, path=site.name)
-                continue
-            alternatives = [dict(target._asdict(), method=verb, path=route.name)
-                            for verb in sorted(verbs - {site.method})
-                            for route, target in c._candidates(indexes, site._replace(method=verb))[1]]
-            yield {'kind': 'http_method_mismatch' if alternatives else 'http_missing_provider',
-                   'source': loc._asdict(), 'method': site.method, 'path': site.name,
-                   'providers': sorted(alternatives, key=lambda r: (r['project'], r['file'], r['line']))[:8]}
+            alternatives = _http_policy.alternatives(indexes, index, site, loc, matches, verbs)
+            if matches and not alternatives:
+                issue = _authority_issue(site, matches, ports)
+                if not issue:
+                    continue
+            else:
+                if not alternatives and _http_policy.excluded(policies[index.project], site, loc):
+                    continue
+                issue = {'kind': 'http_method_mismatch' if alternatives else 'http_missing_provider',
+                         'providers': alternatives}
+            if routes is None:
+                routes = _spa.Routes(index)
+            yield dict(issue, source=loc._asdict(), method=site.method, path=site.name, **routes.describe(loc))
 
 
 def _settings(text):
@@ -157,10 +162,9 @@ def _names(text, layer):
 
 def _scripts(text, location, copies):
     # Compare executable lines, retaining only digests and source locations.
-    lines = text.splitlines()
-    body = []
+    body, functions = [], {}
     function = None
-    for i, raw in enumerate(lines, 1):
+    for i, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith('#'):
             continue
@@ -169,25 +173,42 @@ def _scripts(text, location, copies):
         body.append((i, blake2b(line.encode(), digest_size=16).digest()))
         if function and re.search(r'(?:^|;)\s*}\s*;?\s*(?:#.*)?$', line):
             name, start = function
-            copies['function', name].append((location._replace(line=body[start][0]), body[start:]))
+            functions[name] = start, len(body)
             function = None
     if body:
-        copies['script', Path(location.file).name].append((location, body))
+        scripts = copies[Path(location.file).name]
+        scripts.setdefault(location.project, {})[location.file] = location, body, functions
 
 
 def _drift(copies):
-    for (kind, name), versions in sorted(copies.items()):
-        versions.sort(key=lambda item: item[0])
-        source, left = versions[0]
-        for target, right in versions[1:]:
-            if source.project == target.project:
+    # Match files before functions. Never guess which of two staging.sh copies moved.
+    pairs = []
+    for filename, projects in copies.items():
+        if len(projects) < 2:
+            continue
+        priority = 0 if filename.startswith(('provision', 'staging')) else 1 if _DELIVERY.search(filename) else 2
+        for a, b in combinations(sorted(projects), 2):
+            left, right = projects[a], projects[b]
+            common_paths = left.keys() & right.keys()
+            for path in common_paths:
+                pairs.append((0, priority, filename, left[path], right[path]))
+            if not common_paths and len(left) == len(right) == 1:
+                pairs.append((1, priority, filename, next(iter(left.values())), next(iter(right.values()))))
+
+    pairs.sort()
+    for _, _, filename, (source, left, lf), (target, right, rf) in pairs:
+        for name in (None, *sorted(lf.keys() & rf.keys())):
+            start, end = lf[name] if name else (0, len(left))
+            other, stop = rf[name] if name else (0, len(right))
+            size = min(end - start, stop - other)
+            i = next((j for j in range(size) if left[start + j][1] != right[other + j][1]), size)
+            if i == end - start == stop - other:
+                if not name:
+                    break  # identical executable lines imply identical functions
                 continue
-            i = next((i for i, (a, b) in enumerate(zip(left, right)) if a[1] != b[1]), min(len(left), len(right)))
-            if i == len(left) == len(right):
-                continue
-            yield {'kind': f'bash_{kind}_drift', 'name': name,
-                   'source': source._replace(line=left[min(i, len(left)-1)][0])._asdict(),
-                   'target': target._replace(line=right[min(i, len(right)-1)][0])._asdict()}
+            yield {'kind': 'bash_function_drift' if name else 'bash_script_drift', 'name': name or filename,
+                   'source': source._replace(line=left[min(start + i, end - 1)][0])._asdict(),
+                   'target': target._replace(line=right[min(other + i, stop - 1)][0])._asdict()}
 
 
 def _canonical(key):
@@ -285,8 +306,10 @@ def audit(roots: dict[str, Path], *, limit=50, offset=0, kinds=None, cross_proje
     selected = set(kinds or _KINDS)
     if not selected <= _KINDS:
         raise ValueError('Допустимые kinds: ' + ', '.join(sorted(_KINDS)))
-    indexes, files, aliases, copies, partial = [], {}, {}, defaultdict(list), {}
+    indexes, files, aliases, copies, partial = [], {}, {}, defaultdict(dict), {}
     ports = defaultdict(dict)
+    policies = {}
+    http = any(kind.startswith('http_') for kind in selected)
     for project, path in sorted(roots.items()):
         root = Path(path).absolute()
         if root == Path(root.anchor) or not common.source_path(root, '.') or common.is_sensitive(str(root)):
@@ -294,6 +317,8 @@ def audit(roots: dict[str, Path], *, limit=50, offset=0, kinds=None, cross_proje
         index = c._index(project, root)
         indexes.append(index)
         errors = set(index.errors)
+        if http:
+            policies[project] = _http_policy.exclusions(root, errors)
         if not index.partial:
             errors.update(_delivery(root, index, files, aliases, copies, ports))
         reasons = [{'code': code} for code in sorted(errors)]
@@ -308,7 +333,7 @@ def audit(roots: dict[str, Path], *, limit=50, offset=0, kinds=None, cross_proje
             partial[project] = reasons
     findings, counts = [], Counter()
     total = 0
-    for group, rows in (('http', _http(indexes, ports)), ('config', _config(files, aliases)),
+    for group, rows in (('http', _http(indexes, ports, policies)), ('config', _config(files, aliases)),
                         ('bash', _drift(copies))):
         if not any(kind.startswith(group + '_') for kind in selected):
             continue

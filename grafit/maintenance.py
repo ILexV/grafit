@@ -152,7 +152,7 @@ def _problem(db, live, name, entry, cfg):
 
 
 def doctor(args):
-    from . import cli, installer, native, offline
+    from . import _mcp_runtime, cli, installer, native, offline
     checks = []
 
     def report(component, status, message):
@@ -169,6 +169,7 @@ def doctor(args):
     for command in ('grafit', 'grafit-mcp', 'graphify', 'git'):
         path = shutil.which(command)
         report('bin:' + command, 'ok' if path else 'warning', path or 'нет в PATH')
+    report('mcp-runtime', *_mcp_runtime.check())
     try:
         reg, meta, cfg, files = _state()
         report('config', 'error' if files else 'ok', 'grafit repair: ' + ', '.join(p.name for p in files)

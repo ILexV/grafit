@@ -67,6 +67,43 @@ def test_exact_name_beats_better_vector_and_survives_without_embedding():
     assert search.result_quality({'best_dist': .25}) == 'none'
 
 
+def test_script_compound_name_survives_crowded_index_and_respects_scope():
+    class Scripts(FakeGraph):
+        def query(self, q, params=None):
+            # Обычный full-text и ANN заняты другими узлами, есть только индекс сигнатур.
+            if 'terms' in (params or {}):
+                parts = target[1].removesuffix('()').split('_')
+                return _RS([target] if set(parts).intersection(params['terms']) else [])
+            return super().query(q, params)
+
+    nodes = [('safe:param:check:$1', 'check_role.$1', 'code', 'setup.sh', 'L3-L3', .09),
+             ('wrong', 'check_role()', 'code', 'setup.sh', 'L3-L7', .11),
+             ('copy', 'app_check_process_env()', 'code', 'other.sh', 'L2-L8', .12)]
+    target = ('hit', 'app_check_process_env()', 'code', 'scripts/setup.sh', 'L9-L15', '',
+              'app_check_process_env() | Bash function | scripts setup sh | code', 30.)
+    graph = Scripts(nodes, texts={'copy': 'app_check_process_env() | Bash function | other sh | code'})
+    question = 'где в setup.sh проверяют переменные окружения процесса'
+    for kind in ('all', 'automation'):
+        result = search.search_ex(graph, [0.], question, kind=kind)
+        assert result['rows'][0] == (*target[:7], None)
+        filtered = search.search(graph, [0.], question, kind=kind, exclude=['path:scripts/**'])
+        assert filtered[0][0] == 'copy' and 'hit' not in {row[0] for row in filtered}
+    assert not search.search(graph, [0.], question, kind='docs')
+
+
+def test_script_function_beats_parameter_and_prefers_installation_over_other_copy():
+    graph = FakeGraph([
+        ('safe:param:guard:$1', 'verify_process_env.$1', 'code', 'install.sh', 'L3-L3', .10),
+        ('copy', 'verify_process_env()', 'code', 'staging.sh', 'L1-L4', .11),
+        ('hit', 'verify_process_env()', 'code', 'install.sh', 'L3-L6', .16),
+    ])
+    for question in ('как установщик проверяет окружение процесса',
+                     'проверка переменных окружения процесса при установке'):
+        assert search.search(graph, [0.], question, kind='automation')[0][0] == 'hit'
+    result = search.search_ex(graph, [0.], 'verify_process_env() в staging.sh', kind='automation')
+    assert result['rows'][0][0] == 'copy' and result['quality'] == 'strong'
+
+
 def test_explicit_interface_is_not_replaced_by_implementation():
     graph = FakeGraph([('impl', 'ReportService', 'code', 'src/ReportService.cs', 'L2', .14),
                        ('api', 'IReportService', 'code', 'src/IReportService.cs', 'L5', .19)])

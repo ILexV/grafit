@@ -141,6 +141,39 @@ def test_config_names_and_private_files(tmp_path, monkeypatch):
     assert 'hidden' not in json.dumps(rows)
 
 
+def test_shell_helpers_are_scoped_to_matching_scripts_and_unambiguous_moves(tmp_path):
+    roots = {name: tmp_path / name for name in ('a', 'b')}
+    for project, root in roots.items():
+        (root / 'scripts').mkdir(parents=True)
+        (root / project).mkdir()
+        body = f'cleanup() {{ echo {project}; }}\nfail() {{ exit {1 if project == "a" else 2}; }}\n'
+        (root / f'unrelated-{project}.sh').write_text(body)
+        (root / 'staging.sh').write_text('cleanup() { echo identical; }\n')
+        (root / 'scripts/staging.sh').write_text(body)
+        (root / project / 'moved.sh').write_text(body)
+        (root / 'aaa.sh').write_text(body)
+        (root / 'provision-realm.sh').write_text(body)
+    rows = interfaces.audit(roots, kinds=['bash_function_drift'])['findings']
+    assert [(r['source']['file'], r['target']['file'], r['name']) for r in rows] == [
+        (left, right, name)
+        for left, right in [('provision-realm.sh', 'provision-realm.sh'),
+                            ('scripts/staging.sh', 'scripts/staging.sh'),
+                            ('aaa.sh', 'aaa.sh'), ('a/moved.sh', 'b/moved.sh')]
+        for name in ('cleanup', 'fail')]
+    (roots['a'] / 'moved.sh').write_text('cleanup() { exit 4; }\n')
+    assert not any('moved.sh' in row['source']['file'] for row in interfaces.audit(roots)['findings'])
+
+
+def test_shell_pairs_are_not_limited_to_the_first_project(tmp_path):
+    roots = {name: tmp_path / name for name in ('a', 'b', 'c')}
+    for project, root in roots.items():
+        root.mkdir()
+        (root / 'staging.sh').write_text(f'check() {{ echo {project}; }}\n')
+    rows = interfaces.audit(roots, kinds=['bash_script_drift'])['findings']
+    assert [(r['source']['project'], r['target']['project']) for r in rows] == [
+        ('a', 'b'), ('a', 'c'), ('b', 'c')]
+
+
 def test_delivery_drift(tmp_path):
     roots = {}
     for project, flag in [('a', '-e'), ('b', '-f')]:

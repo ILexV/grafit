@@ -1,6 +1,6 @@
 import os
 
-from grafit.contracts import links
+from grafit.contracts import _extract, _index, links
 
 
 def _put(root, name, source):
@@ -38,6 +38,61 @@ router.get('/api/orders/:order/items', items);
     assert links(roots, "/api/orders/:id") == rows
     assert links(roots, "src/client.ts") == rows
     assert not links(roots, "missing")
+
+
+def test_regex_literals_are_not_code_and_division_keeps_real_calls():
+    sites = _extract("view.tsx", r'''fetch("/before");
+const name = /filename\*=UTF-8''([^;\s]+)/i.exec(header);
+const quoted = /* RFC */ /filename="?([^";]+)"?/i;
+const text = input.replace(/{([^}]+)}/g, format);
+const match = () => /[)}\/]/.test(input);
+function ignore() { return /fetch('ignored')|GhostDto|[}/]/gi; }
+const component = <div>{total / fetch("/divider") / scale}</div>;
+fetch(`/after/${id}`, { method: 'PATCH' });''')
+    assert [(s.role, s.method, s.name, s.line) for s in sites] == [
+        ("call", "GET", "/before", 1), ("call", "GET", "/divider", 7),
+        ("call", "PATCH", "/after/{param}", 8)]
+
+
+def test_csharp_raw_verbatim_and_interpolated_literals_keep_real_contracts():
+    sites = _extract("Data.cs", r'''var csv = $"\"{value.Replace("\"", "\"\"")}\"";
+var prompt = """
+    text ) } "create"
+    client.GetAsync("/fake");
+    """ + "\n" + $$""""literal """ {"""";
+var example = @"line (
+  app.MapGet(""/fake"", Handler);";
+client.GetAsync($"/files/{id}");
+app.MapGet("""/files/{id}""", Handler);''')
+    assert [(s.role, s.name, s.line) for s in sites] == [
+        ("call", "/files/{id}", 8), ("route", "/files/{id}", 9)]
+
+
+def test_literals_do_not_hide_unbalanced_delimiters():
+    for rel, source in [
+        ("broken.ts", "const r = /[{]/;\nfunction broken() {"),
+        ("broken.js", "const n = 1;\nn / (fetch('/a') / n;"),
+        ("broken.cs", 'var s = """(""";\nclient.GetAsync("/a"));'),
+    ]:
+        assert [s.line for s in _extract(rel, source) if s.role == "invalid"] == [2]
+
+
+def test_http_target_metadata_keeps_local_and_remote_axios_calls_distinct(tmp_path):
+    _put(tmp_path, "client.ts", 'export const api = axios.create({baseURL: "//example.org/api"});')
+    _put(tmp_path, "calls.ts", '''import {api} from "./client";
+api.get("/external");
+api.post("/local", {baseURL: "https://wrong", list: [1, 2]}, {baseURL: "/app"});
+api.get("/other", {baseURL: `${config.baseUrl}/alt`});
+fetch("/local");
+fetch(`${settings.endpoint}/remote`);
+axios.post("/body", {baseURL: "https://wrong"});
+api.get("https://example.org/direct");''')
+    calls = sorted((s.line, s.name, s.absolute, s.owner) for s, _ in _index("ui", tmp_path).resolved_sources()
+                   if s.role == "call")
+    assert calls == [
+        (2, "/api/external", True, "api"), (3, "/app/local", False, "api"),
+        (4, "/alt/other", True, "api"), (5, "/local", False, ""), (6, "/remote", True, ""),
+        (7, "/body", False, "axios"), (8, "/direct", True, "api")]
 
 
 def test_single_tree_prefers_explicit_route_and_resolves_group_prefixes(tmp_path):

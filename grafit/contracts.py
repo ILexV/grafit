@@ -37,6 +37,8 @@ class _Site(NamedTuple):
     client: tuple[str, str] | None = None
     # None для регистрозависимых путей, () для ASP.NET без ограничения версии.
     api_versions: tuple[str, ...] | None = None
+    absolute: bool = False
+    owner: str = ""
 
 
 class _Location(NamedTuple):
@@ -49,6 +51,17 @@ class _Location(NamedTuple):
 # примеры). Маркер сохраняет позицию литерала, нужного именно как аргумент.
 _QUOTED = r'''(?P<string>"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`)'''
 _JS = re.compile(r"//[^\n]*|/\*[\s\S]*?\*/|" + _QUOTED)
+_SCRIPT = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+_SCRIPT_TOKEN = re.compile(_JS.pattern + r"|(?P<slash>/)")
+# Только в начале выражения: не съесть деление, закрывающий тег JSX или вызов между ними.
+_REGEX_PREFIX = re.compile(r"(?:[=({\[,:;!?~&|^%*]|=>|(?<!\+)\+|(?<!-)-|"
+                           r"(?<![\w$.])(?:return|throw|yield|await|case|typeof|void|delete|in|of|else))\Z")
+_REGEX = re.compile(r"/(?:\\[^\r\n]|\[(?:\\[^\r\n]|[^\]\\\r\n])*\]|[^/\\[\r\n])+/[dgimsuvy]*")
+_CS_TOKEN = re.compile(r'(?<!\$)\$*(?P<raw>"{3,})|(?P<interp>\$@"|@\$"|\$")|'
+                       r'(?P<verbatim>@"(?:[^"]|"")*")|' + _JS.pattern)
+_CS_EXPRESSION = re.compile(_CS_TOKEN.pattern + r"|[{}]")
+_CS_TEXT = re.compile(r'\\.|{{|["{\r\n]')
+_CS_VERBATIM = re.compile(r'""|{{|["{]')
 _PY = re.compile(r'''\#[^\n]*|"""[\s\S]*?"""|''' + r"'''[\s\S]*?'''|" + _QUOTED)
 _VERBS = "get|post|put|delete|patch|head|options"
 _CALL = re.compile(
@@ -59,6 +72,8 @@ _CALL = re.compile(
     r"(?:\s*<[^;()]{1,200}>)?\s*\(\s*"
     rf"(?:HttpMethod\.(?P<verb>{_VERBS})\s*,\s*)?(?P<arg>[$@f]?\x01|\{{|\w+\b)", re.I)
 _OPTION = re.compile(r"\b(method|url|baseURL)\s*:\s*(\x01|\w+)", re.I)
+_ARGUMENT = re.compile(r"[][(){},]")
+_CONFIG = re.compile(r"\s*(\{)")
 _CONCAT = re.compile(r"\s*\+\s*(\x01|encodeURIComponent\([^()]{1,120}\)|\w+(?:\.\w+)*)")
 _BASE = re.compile(r"\b(?:const|let|var|string)\s+(\w+)\s*=\s*([$@]?\x01|\w+\b)")
 _END_VALUE = re.compile(r"[ \t]*(?:;|[\r\n]|$)")
@@ -87,6 +102,99 @@ _API_VERSION = re.compile(r"\[ApiVersion\(\s*(\x01)\s*\)\]")
 _VERSION_PART = re.compile(r"v\{\w+:apiVersion\}", re.I)
 _VERSION = re.compile(r"v(\d+(?:\.\d+)?)", re.I)
 _GUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def _cs_interpolated_end(text, opening):
+    """Внутри {выражения} кавычки принадлежат вложенным строкам, а не внешней."""
+    stack = [_CS_VERBATIM if "@" in opening[0] else _CS_TEXT]
+    pos = opening.end()
+    while token := stack[-1].search(text, pos):
+        pos = token.end()
+        if token.lastgroup == "interp":
+            stack.append(_CS_VERBATIM if "@" in token[0] else _CS_TEXT)
+        elif token.lastgroup == "raw":
+            close = text.find(token["raw"], pos)
+            if close < 0:
+                break
+            pos = close + len(token["raw"])
+        elif token[0] == "{":
+            stack.append(_CS_EXPRESSION)
+        elif token[0] in ('"', "}"):
+            stack.pop()
+            if not stack:
+                return pos
+        elif token[0] in ("\r", "\n"):
+            break
+    return None
+
+
+def _mask(rel, text, strings):
+    tokens = _JS
+    if rel.endswith(_SCRIPT):
+        tokens = _SCRIPT_TOKEN
+    elif rel.endswith(".cs"):
+        tokens = _CS_TOKEN
+    elif rel.endswith(".py"):
+        tokens = _PY
+    parts = []
+    pos = copied = 0
+    regex_allowed = True
+    while token := tokens.search(text, pos):
+        start, end = token.span()
+        kind = token.lastgroup
+        if tokens is _SCRIPT_TOKEN and kind != "string":
+            # Комментарий не меняет контекст предыдущего значимого токена.
+            prev = start
+            while prev > pos and text[prev - 1].isspace():
+                prev -= 1
+            if prev > pos:
+                regex_allowed = _REGEX_PREFIX.search(text, max(pos, prev - 12), prev) is not None
+            if kind == "slash":
+                regex = _REGEX.match(text, start) if regex_allowed else None
+                if not regex:
+                    pos = end
+                    regex_allowed = True
+                    continue
+                end = regex.end()
+                regex_allowed = False
+        if kind == "raw":
+            close = text.find(token["raw"], end)
+            if close < 0:
+                pos = end
+                continue
+            strings[start] = text[end:close]
+            end = close + len(token["raw"])
+        elif kind == "interp":
+            close = _cs_interpolated_end(text, token)
+            if close is None:
+                pos = end
+                continue
+            strings[start] = text[end:close - 1]
+            end = close
+        elif kind == "verbatim":
+            strings[start] = text[start + 2:end - 1].replace('""', '"')
+        elif kind == "string":
+            strings[start] = text[start + 1:end - 1]
+            regex_allowed = False
+        parts.append(text[copied:start])
+        if start in strings:
+            parts.append("\x01")
+            start += 1
+        parts.append(" " * (end - start))
+        pos = copied = end
+    parts.append(text[copied:])
+    return "".join(parts)
+
+
+def _http_url(raw, bases):
+    # Не сохранять значение хоста. Учитывать и известную относительную константу baseURL.
+    base = re.match(r"^\$?\{([\w.]+)\}(?=/|$)", raw)
+    if base:
+        if base[1] in bases:
+            raw = bases[base[1]].rstrip("/") + raw[base.end():]
+        elif re.search(r"(?:base_?url|base_?uri|endpoint|host|origin)$", base[1], re.I):
+            return raw[base.end():], True
+    return raw, bool(re.match(r"^(?:https?:)?//", raw, re.I))
 
 
 def _path(raw: str, bases: dict[str, str], prefix: str = "") -> str:
@@ -131,6 +239,25 @@ def _options(code, strings, start, bases):
             option = _OPTION.match(code, start + token.start())
             result[token[0].lower()] = strings.get(option.start(2), bases.get(option[2], "")) if option else ""
     return result
+
+
+def _axios_config(code, end, method):
+    # После URL идёт config, а у post/put/patch сначала тело. Не принять его baseURL за настройку.
+    commas = 2 if method in {"post", "put", "patch"} else 1
+    depth = 0
+    for delim in _ARGUMENT.finditer(code, end, end + 4096):
+        if delim[0] in "[({":
+            depth += 1
+        elif delim[0] in "])}":
+            if not depth:
+                break
+            depth -= 1
+        elif not depth:
+            commas -= 1
+            if not commas:
+                config = _CONFIG.match(code, delim.end())
+                return config.start(1) if config else None
+    return None
 
 
 def _host(name):
@@ -237,7 +364,9 @@ def _calls(rel, code, strings, pairs, line):
         base = _options(code, strings, client.start(2), bases).get("baseurl")
         if base:
             name = client[1]
-            site = _Site("client", _path(base, bases) or "/", line(client.start()), name, authority=_authority(base))
+            base, absolute = _http_url(base, bases)
+            site = _Site("client", _path(base, bases) or "/", line(client.start()), name,
+                         authority=_authority(base), absolute=absolute)
             yield site
             if re.search(rf"\bexport\s+default\s+{name}\b", code):
                 yield site._replace(method="default")
@@ -336,31 +465,29 @@ def _calls(rel, code, strings, pairs, line):
             method = re.sub(r"^(?:http|map)|(?:mapping|(?:asjson|fromjson|string|stream|bytearray)?async)$", "", fn)
         if not re.fullmatch(_VERBS, method, re.I):
             continue
-        if not route and raw.startswith(("${", "{")):
-            # An interpolated base URL isn't a path segment.
-            base = re.match(r"^\$?\{([\w.]*?(?:baseurl|baseuri|endpoint|host))\}(?=/)", raw, re.I)
-            if base and base[1] not in bases:
-                raw = raw[base.end():]
+        if not route:
+            raw, absolute = _http_url(raw, bases)
         path = _path(raw, bases, prefix)
         if path:
             if route:
                 yield _Site("route", path, pos, method.upper(), api_versions=versions)
                 continue
-            base = re.match(r"^\$?\{(\w+)\}(?=/)", raw)
-            url = bases.get(base[1], raw) if base else raw
+            url = raw
             client = None
-            if not re.match(r"^(?:https?:)?//", url, re.I):
-                if owner in imports and method in {"get", "delete", "head", "options"}:
-                    if opts := re.match(r"\s*,\s*(\{)", code[end:end + 512]):
-                        options = _options(code, strings, end + opts.start(1), bases)
+            if not absolute:
+                if owner and fn in {"get", "delete", "head", "options", "post", "put", "patch"}:
+                    config = _axios_config(code, end, fn)
+                    if config is not None:
+                        options = _options(code, strings, config, bases)
                 if override := options.get("baseurl"):
-                    path = _path(raw, bases, _path(override, bases))
-                    url = override
+                    url, absolute = _http_url(override, bases)
+                    path = _path(raw, bases, _path(url, bases))
                 elif owner or fn == "api":
                     client = imports.get(owner or fn)
             # Произвольный импортированный .get() может быть словарём, а не клиентом.
             role = "candidate" if client and owner and not _HTTP_OWNER.search(owner) else "call"
-            yield _Site(role, path, pos, method.upper(), authority=_authority(url), client=client)
+            yield _Site(role, path, pos, method.upper(), authority=_authority(url), client=client,
+                        absolute=absolute, owner=owner)
 
 
 # Только литералы в известных позициях API брокеров. Имена транспорта — часть
@@ -515,14 +642,7 @@ def _schema(rel, m, code, strings, pairs):
 
 def _extract(rel: str, text: str) -> tuple[_Site, ...]:
     strings = {}
-
-    def mask(m):
-        if m.lastgroup:
-            strings[m.start()] = m[0][1:-1]
-            return "\x01" + " " * (len(m[0]) - 1)
-        return " " * len(m[0])
-
-    code = (_PY if rel.endswith(".py") else _JS).sub(mask, text.replace("\x01", " "))
+    code = _mask(rel, text.replace("\x01", " "), strings)
     breaks = [m.start() for m in re.finditer("\n", text)]
 
     def line(pos):
@@ -563,6 +683,9 @@ def _extract(rel: str, text: str) -> tuple[_Site, ...]:
     if stack and rel.endswith((".cs", ".ts", ".js", ".tsx")):
         sites.append(_Site("invalid", "", line(stack[0])))
     sites.extend(_calls(rel, code, strings, pairs, line))
+    if rel.endswith(_SCRIPT):
+        from ._spa import evidence
+        sites.extend(evidence(_Site, rel, code, strings, pairs, line, sites))
     for m in _DECL.finditer(code):
         if shared or _TYPE.fullmatch(m[1]) or m[0].startswith("enum "):
             declared.add(m[1])
@@ -641,7 +764,7 @@ class _Index:
                 base = self.clients.get(site.client)
                 if base:
                     site = site._replace(role="call", name=base.name.rstrip("/") + site.name,
-                                         authority=base.authority)
+                                         authority=base.authority, absolute=base.absolute)
                 elif site.role == "candidate":
                     continue
             yield site, address

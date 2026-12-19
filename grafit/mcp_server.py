@@ -13,7 +13,7 @@ from __future__ import annotations
 import contextvars, functools, json, os, re, sys, time
 from pathlib import Path
 from redis.exceptions import ConnectionError as DatabaseUnavailable, TimeoutError as DatabaseTimeout
-from . import assist, common, contracts, deadline, dupes, flow, insights, nav, reports, search, telemetry
+from . import _mcp_runtime, assist, common, contracts, deadline, dupes, flow, insights, nav, reports, search, telemetry
 
 HOST = os.environ.get("GRAFIT_HOST", "localhost")
 PORT = int(os.environ.get("GRAFIT_PORT", "6399"))
@@ -247,6 +247,8 @@ def tool_enabled(name: str, spec: str | None = None) -> bool:
 
 try:
     from mcp.server.fastmcp import FastMCP
+    from mcp.server.fastmcp.exceptions import ToolError
+    from mcp.types import TextContent
 except Exception as ex:  # pragma: no cover
     raise SystemExit("Не установлен MCP SDK. Поставь: pip install 'grafit-mcp[mcp]' или mcp") from ex
 
@@ -288,7 +290,24 @@ score — близость 0..1, шкала сжата (0.80–0.87 бывает
 сборки» (перепроверь их в файле); результаты из неизменённых файлов надёжны.
 """
 
-mcp = FastMCP("grafit", instructions=_INSTRUCTIONS)
+
+class _GrafitMCP(FastMCP):
+    async def call_tool(self, name, arguments):
+        """Announce upgrades once per MCP reply, outside JSON and context budgets."""
+        try:
+            result = await super().call_tool(name, arguments)
+        except ToolError as exc:
+            if message := _mcp_runtime.warning():
+                raise ToolError(f"{exc}\n{message}") from exc
+            raise
+        if message := _mcp_runtime.warning():
+            # FastMCP returns a list or (content, structuredContent) for typed tools.
+            content = result[0] if isinstance(result, tuple) else result
+            content.append(TextContent(type="text", text=message))
+        return result
+
+
+mcp = _GrafitMCP("grafit", instructions=_INSTRUCTIONS)
 
 
 def _tool(fn):
@@ -1214,7 +1233,8 @@ def main():
     # подменяется атомарно), очередь — через flock проекта и семафор заливок.
     from . import refresh
     refresh.spawn_background()
-    mcp.run()
+    with _mcp_runtime.registered():
+        mcp.run()
 
 
 if __name__ == "__main__":

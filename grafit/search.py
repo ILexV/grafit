@@ -20,6 +20,12 @@ _VEC_Q = (f"CALL db.idx.vector.queryNodes('Entity','embedding',$cand, vecf32($q)
           f"YIELD node, score RETURN {_COLS}")
 _LEX_Q = (f"CALL db.idx.fulltext.queryNodes('Entity', $q) "
           f"YIELD node, score RETURN {_COLS} ORDER BY score DESC, node.id LIMIT $cand")
+# Full-text считает snake_case одним словом: check* не находит app_check_role.
+# Выбираем по индексированной сигнатуре, разбираем только имена функций из этого среза.
+_SCRIPT_Q = ("CALL db.idx.fulltext.queryNodes('Entity', $q) YIELD node, score "
+             "WITH node, score, [part IN split(replace(replace(toLower(node.label), '()', ''), "
+             "'-', '_'), '_') WHERE part IN $terms] AS hits WHERE size(hits) > 0 "
+             f"RETURN {_COLS} ORDER BY size(hits) DESC, score DESC, node.id LIMIT $cand")
 _LINK_Q = ("MATCH (n:Entity)-[r:LINK]-(node:Entity) WHERE n.id IN $ids "
            "AND r.relation IN $rels RETURN DISTINCT r.relation, n.id, "
            "node.id, node.label, node.file_type, node.source_file, node.source_location, "
@@ -64,7 +70,7 @@ def get_reranker(threads=4, model_name=None, prepared=False):
     return TextCrossEncoder(model_name=name, threads=threads, **options), name
 
 
-def _lexical(graph, query, cand):
+def _lexical(graph, query, cand, kind):
     """Только токены, не сырой запрос с операторами RediSearch. Индекс необязателен."""
     if not query.lexical:
         return []
@@ -74,6 +80,16 @@ def _lexical(graph, query, cand):
         rows = graph.query(_LEX_Q, params=params).result_set
     except ResponseError:
         return []  # старый граф без full-text: BM25 останется по векторному пулу
+    if (kind == "automation" or query.script_files
+            or query.concepts & {"script", "shell", "bash", "powershell", "install", "env"}):
+        params = {"q": "@text:(bash|powershell|awk|jq) @text:(function)",
+                  "terms": query.lexical, "cand": min(cand, 64)}
+        try:
+            scripts = graph.query(_SCRIPT_Q, params=params).result_set
+        except ResponseError:
+            scripts = []  # полевой поиск недоступен в старом индексе
+        if scripts:
+            rows = [*scripts, *rows]
     # Часто используемое имя в чужих телах может занять весь пул. Отдельная
     # выборка из поля label также находит составные имена по префиксу действия.
     names = sorted(query.identifiers)
@@ -248,7 +264,7 @@ def search_ex(graph, qvec, question, k=8, cand=60, test_penalty=0.5,
            k, cand, test_penalty, drop_generic, hybrid, rrf_c, lex_weight, kind, dedupe,
            hide_fragments, collapse, _vcand, STRONG_DIST, NONE_DIST, STRONG_GAP,
            exclude, dictionary, language)
-    return query_cache.cached("search", ("automation-v2", key) if kind == "automation" else key, compute)
+    return query_cache.cached("search", ("ranking-v3", key), compute)
 
 
 def _search(graph, qvec, question, k, cand, test_penalty, drop_generic, reranker,
@@ -272,7 +288,7 @@ def _search(graph, qvec, question, k, cand, test_penalty, drop_generic, reranker
         pools["query"] = ranking.Query(question, dictionary)
     query = pools.get("query")
     if query and vcand not in pools:
-        pools[vcand] = _lexical(graph, query, vcand)
+        pools[vcand] = _lexical(graph, query, vcand, kind)
     lex_rows = pools.get(vcand, ())
     saturated = len(vec_rows) >= vcand or len(lex_rows) >= vcand
     if query and query.frames and len(vec_rows) >= vcand and "frames" not in pools:

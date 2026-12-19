@@ -12,7 +12,7 @@ from collections import Counter
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 
-from . import common, nav
+from . import common, extractors, nav
 
 # Префиксы покрывают падежи/спряжения. Первое слово — ключ понятия; дополнения
 # нужны для разных соглашений об именовании в коде, не для подмены вектора запроса.
@@ -30,6 +30,9 @@ _RU = {
     'уведом': 'notification notify notice', 'подтвержд': 'confirm approval',
     'пользовател': 'user users', 'доступ': 'access permission', 'филиал': 'branch',
     'провер': 'check validate verify', 'разреш': 'permission allow', 'авторизац': 'auth authorization',
+    'валидац': 'check validate verify', 'процесс': 'process', 'окружен': 'env environment',
+    'переменн': 'variable variables var vars', 'ключ': 'key keys', 'скрипт': 'script',
+    'установ': 'install installer installation', 'инсталл': 'install installer installation',
     'токен': 'token jwt', 'рол': 'role', 'парол': 'password', 'вход': 'login sign',
     'скач': 'download', 'загруз': 'load upload fetch', 'сохран': 'save store',
     'удал': 'delete remove', 'созда': 'create', 'добав': 'add append', 'обнов': 'update refresh',
@@ -55,6 +58,7 @@ _STOP = set(('где как что это для или при про чем ч�
 # Глаголы/действия отличают «проверить доступ» от модели, в которой хранится permission.
 _ACTION = set(('zoom pinch gesture drag pan scroll wait check download load save delete create add '
                'update read write search send export handle subscribe format count compare confirm').split())
+_SCRIPT_LANGUAGES = {'Bash', 'PowerShell', 'AWK', 'jq'}
 _CAMEL = re.compile(r'(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])')
 _WORD = re.compile(r'[^\W_]+')
 _DECL = re.compile(r'^(?:(?:export|declare|default|public|private|internal|sealed|abstract)\s+)*'
@@ -189,6 +193,7 @@ class Evidence:
     auxiliary: bool
     implementation: bool
     origin: float = 0.
+    script_file: bool = False
 
     @property
     def body(self):
@@ -211,6 +216,8 @@ class Query:
         self.error = error[1].casefold() if error else ''
         self.message = (error[2] or '').strip().casefold() if error else ''
         self.groups = list(_domain_groups(question, dictionary or {}))
+        self.script_files = {name for name in re.findall(r'(?<![\w.-])[\w.-]+\.\w+', question.casefold())
+                             if extractors.language(name) in _SCRIPT_LANGUAGES}
         raw = re.findall(r'\w+', question)
         self.identifiers = {w.lower() for w in raw if w.isascii() and len(w) >= 2
                             and (len(raw) == 1 or '_' in w or _CAMEL.search(w))}
@@ -279,8 +286,11 @@ class Query:
         body = body_text(row[1], row[3], row[6]).lstrip()
         words = list(_words(body))
         freq = Counter(self._matches(words))
-        name = set(self._matches(_words(row[1])))
-        path = set(self._matches(_words(row[3] or '')))
+        # У параметров «функция.$1» имя владельца — не имя самого параметра.
+        symbol = row[1].rsplit('.', 1)[-1] if row[0].startswith('safe:param:') else row[1]
+        name = set(self._matches(_words(symbol)))
+        sf = row[3] or ''
+        path = set(self._matches(_words(sf)))
         if self.domain:
             if label in self.domain:
                 name.add(self.domain[label])
@@ -289,12 +299,21 @@ class Query:
                     freq[self.domain[word]] += 1
         auxiliary = (row[2] == 'code' and not self.wants_type and not exact
                      and bool(_CTOR.match(label) or _DECL.match(body)))
+        # У скриптов вместо исходника нередко только «Bash function [params: …]».
+        script = (row[2] == 'code' and (row[1].endswith('()') or ' function' in body)
+                  and extractors.language(sf) in _SCRIPT_LANGUAGES)
         implementation = (row[2] == 'code' and not auxiliary and
-                          bool(_IMPLEMENTATION.match(body) or
+                          bool(script or _IMPLEMENTATION.match(body) or
                                (row[1].endswith(')') and ('{' in body or '=>' in body))))
+        script_file = False
+        # Совпадения только по общему глаголу («проверить») для бонуса за файл мало.
+        if script and (exact or name - self.actions):
+            file = sf.replace('\\', '/').rsplit('/', 1)[-1].casefold()
+            script_file = (file in self.script_files if self.script_files
+                           else file.rsplit('.', 1)[0] in self.alias)
         origin = self._origin(row, label, body) if self.frames or self.error else 0.
         return Evidence(name, name | freq.keys(), path, freq, len(words), exact, auxiliary,
-                        implementation, origin)
+                        implementation, origin, script_file)
 
     def rerank(self, evidence, scores, reasons, links):
         """RRF уже в scores. Сигналы ограничены, чтобы редкое слово не вытеснило весь топ."""
@@ -328,7 +347,11 @@ class Query:
                 score += .16
             elif self.actions:
                 score *= .78
-            if e.path - e.hits:
+            if e.script_file:
+                # Выбрать нужную копию функции до свёртки, даже если ANN нашёл только другую.
+                score += 1.25 if self.script_files else .45
+                why.append('имя скрипта')
+            elif e.path - e.hits:
                 score += .08
                 why.append('путь: ' + ', '.join(sorted(e.path - e.hits)))
             if nid in links and e.hits:
